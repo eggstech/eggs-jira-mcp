@@ -9,6 +9,8 @@ lead_chat_webhook: null
 kit_min_version: 0.1.0
 timezone: Asia/Ho_Chi_Minh
 frozen_label: legacy-frozen
+# Dashboard "EGGS – Việc của tôi": eggs_next links to it as agenda_url.
+my_work_dashboard_id: "10301"
 flagged_impediment_value: Impediment
 reschedule_pending_value: "Chờ duyệt"
 reschedule_interrupt_value: "Chen ngang"

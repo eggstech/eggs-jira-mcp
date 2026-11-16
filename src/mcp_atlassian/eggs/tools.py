@@ -750,16 +750,28 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
                 "chọn một intent, gọi tool với dry_run=true, xác nhận, rồi gọi thật."
             )
 
+        agenda_url = (
+            f"{cfg.jira_url.rstrip('/')}/secure/Dashboard.jspa"
+            f"?selectPageId={cfg.my_work_dashboard_id}"
+            if cfg.my_work_dashboard_id
+            else None
+        )
         if agenda_total > len(agenda):
+            where = (
+                f"xem đủ tại {agenda_url}"
+                if agenda_url
+                else "hỏi theo mã issue hoặc dự án để xem"
+            )
             hint += (
                 f" Agenda có {agenda_total} mục, đang hiện {len(agenda)} mục đầu; "
-                f"nói với người dùng còn {agenda_total - len(agenda)} mục nữa, hỏi "
-                "theo mã issue hoặc dự án để xem."
+                f"nói với người dùng còn {agenda_total - len(agenda)} mục nữa, "
+                f"{where}."
             )
         data = {
             "me": identity_to_dict(ident),
             "agenda": [agenda_item_to_dict(it) for it in agenda],
             "agenda_total": agenda_total,
+            "agenda_url": agenda_url,
             "mentioned": mentioned,
             "intents": intents,
             "matched_intents": matched_intents,

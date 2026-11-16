@@ -50,6 +50,8 @@ class EggsConfig:
     lead_users: frozenset[str] = frozenset()
     timezone: str = "Asia/Ho_Chi_Minh"
     frozen_label: str = "legacy-frozen"
+    # Jira dashboard listing everything of the viewer (currentUser() filters).
+    my_work_dashboard_id: str | None = "10301"
     flagged_impediment_value: str = "Impediment"
     reschedule_pending_value: str = "Chờ duyệt"
     reschedule_interrupt_value: str = "Chen ngang"
@@ -356,6 +358,11 @@ def load_config(path: str | None = None) -> EggsConfig:
         lead_users=lead_users,
         timezone=data.get("timezone", "Asia/Ho_Chi_Minh"),
         frozen_label=data.get("frozen_label", "legacy-frozen"),
+        my_work_dashboard_id=(
+            str(data["my_work_dashboard_id"])
+            if data.get("my_work_dashboard_id")
+            else (None if "my_work_dashboard_id" in data else "10301")
+        ),
         flagged_impediment_value=data.get("flagged_impediment_value", "Impediment"),
         reschedule_pending_value=data.get("reschedule_pending_value", "Chờ duyệt"),
         reschedule_interrupt_value=data.get("reschedule_interrupt_value", "Chen ngang"),

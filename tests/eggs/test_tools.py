@@ -327,6 +327,10 @@ class TestEggsToolBehavior:
         assert data["agenda_total"] == 13
         assert [it["key"] for it in data["agenda"]][-1] == "RFID-10"
         assert "còn 3 mục" in data["hint"]
+        assert data["agenda_url"] == (
+            f"{cfg.jira_url}/secure/Dashboard.jspa?selectPageId=10301"
+        )
+        assert data["agenda_url"] in data["hint"]
 
     @pytest.mark.asyncio
     async def test_next_with_text_puts_mentioned_keys_first(self, cfg: EggsConfig):
