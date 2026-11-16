@@ -1324,10 +1324,16 @@ def build_agenda(
             esc = snapshot.escalations[it.key]
             # Higher level first (-2 before -1 before 0)
             return (1, -esc.level, proj, num)
-        if it.priority == 7 and it.key:
-            iss = snapshot.issues.get(it.key)
+        if it.priority == 7:
+            # Bugs to fix, then work in progress, then work to start, then
+            # informational items without actions.
+            iss = snapshot.issues.get(it.key) if it.key else None
             if iss and iss.type == "bug_sub" and iss.status == "todo":
+                return (7, -2, proj, num)
+            if iss and iss.status == "in_progress":
                 return (7, -1, proj, num)
+            if not it.actions:
+                return (7, 1, proj, num)
         return (it.priority, 0, proj, num)
 
     filtered_items.sort(key=sort_key)

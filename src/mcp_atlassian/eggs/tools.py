@@ -113,6 +113,8 @@ WRITE_EGGS_TOOL_NAMES = frozenset(
 
 ALL_EGGS_TOOL_NAMES = READ_EGGS_TOOL_NAMES | WRITE_EGGS_TOOL_NAMES
 
+AGENDA_LIMIT = 10
+
 DEPLOY_RAW_SAFE_WRITE_TOOLS = frozenset(
     {
         "jira_add_comment",
@@ -727,9 +729,9 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
             mentioned = mentioned_keys(text, active_projects)
             mentioned_items = [it for it in agenda if it.key in mentioned]
             other_items = [it for it in agenda if it.key not in mentioned]
-            agenda = (mentioned_items + other_items)[:10]
-        else:
-            agenda = agenda[:10]
+            agenda = mentioned_items + other_items
+        agenda_total = len(agenda)
+        agenda = agenda[:AGENDA_LIMIT]
 
         intents = [intent_to_dict(i) for i in intents_for(ident)]
         available_intents = intents_for(ident)
@@ -740,17 +742,24 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
         )
 
         if not ident.roles and not ident.is_lead:
+            # Only the Stories this user holds that still need splitting.
             hint = "Bạn chưa có vai trò trong dự án nào, báo Lead."
-            agenda = []
         else:
             hint = (
                 "Hiện agenda dạng danh sách đánh số; với ý định của người dùng, "
                 "chọn một intent, gọi tool với dry_run=true, xác nhận, rồi gọi thật."
             )
 
+        if agenda_total > len(agenda):
+            hint += (
+                f" Agenda có {agenda_total} mục, đang hiện {len(agenda)} mục đầu; "
+                f"nói với người dùng còn {agenda_total - len(agenda)} mục nữa, hỏi "
+                "theo mã issue hoặc dự án để xem."
+            )
         data = {
             "me": identity_to_dict(ident),
             "agenda": [agenda_item_to_dict(it) for it in agenda],
+            "agenda_total": agenda_total,
             "mentioned": mentioned,
             "intents": intents,
             "matched_intents": matched_intents,

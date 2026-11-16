@@ -293,6 +293,42 @@ class TestEggsToolBehavior:
             assert "uat" not in intent_names
 
     @pytest.mark.asyncio
+    async def test_next_says_how_many_items_were_cut(self, cfg: EggsConfig):
+        server = FastMCP("test_jira")
+        register_eggs_tools(server, force=True)
+        bot_gateway = FakeGateway(
+            user="eggsbot", role_members={"RFID": {"Developers": ["dev1"]}}
+        )
+        user_gateway = FakeGateway(user="dev1", issues={})
+        items = [
+            AgendaItem(
+                priority=7,
+                key=f"RFID-{n}",
+                project="RFID",
+                title=f"T{n}",
+                say=f"Do {n}",
+                actions=[],
+            )
+            for n in range(1, 14)
+        ]
+        with (
+            patch("mcp_atlassian.eggs.tools.load_config", return_value=cfg),
+            patch(
+                "mcp_atlassian.eggs.tools.get_user_gateway",
+                AsyncMock(return_value=user_gateway),
+            ),
+            patch(
+                "mcp_atlassian.eggs.tools.get_roles_reader", return_value=bot_gateway
+            ),
+            patch("mcp_atlassian.eggs.tools.build_agenda", return_value=items),
+        ):
+            res = await server.call_tool("eggs_next", {})
+            data = json.loads(res.content[0].text)
+        assert data["agenda_total"] == 13
+        assert [it["key"] for it in data["agenda"]][-1] == "RFID-10"
+        assert "còn 3 mục" in data["hint"]
+
+    @pytest.mark.asyncio
     async def test_next_with_text_puts_mentioned_keys_first(self, cfg: EggsConfig):
         server = FastMCP("test_jira")
         register_eggs_tools(server, force=True)

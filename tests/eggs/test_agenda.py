@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+from dataclasses import replace as dataclasses_replace
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -1913,3 +1914,40 @@ def test_match_intents_needs_whole_words_and_ignores_eggs():
     assert match_intents("restart booking", intents) == []
     assert match_intents("eggs", intents) == []
     assert match_intents("start RFID-1", intents) == ["start"]
+
+
+def test_info_items_sort_after_work_to_start(cfg, cal):
+    holder = Identity(
+        username="quang.nguyen",
+        display_name="Quang",
+        roles={"EGGSBOX": {"dev"}},
+        is_lead=False,
+    )
+    snap = _unsplit_snapshot()
+    task = _make_issue("ZZZ-1", status="todo", assignee="quang.nguyen")
+    cfg.projects["ZZZ"] = ProjectConfig(key="ZZZ", default_lead_ba="lead")
+    snap.issues[task.key] = task
+    holder = dataclasses_replace(holder, roles={"EGGSBOX": {"dev"}, "ZZZ": {"dev"}})
+    now = datetime(2026, 11, 10, 10, 0, tzinfo=ZoneInfo("Asia/Ho_Chi_Minh"))
+    keys = [it.key for it in build_agenda(snap, holder, cfg, now, cal)]
+    assert keys == ["ZZZ-1", None]
+
+
+def test_work_in_progress_sorts_before_work_to_start(cfg, cal):
+    dev = Identity(
+        username="alice", display_name="A", roles={"RFID": {"dev"}}, is_lead=False
+    )
+    todo = _make_issue("RFID-2", status="todo")
+    doing = _make_issue("RFID-30", status="in_progress")
+    snap = Snapshot(
+        issues={todo.key: todo, doing.key: doing},
+        flags={},
+        escalations={},
+        flows={},
+        epics={},
+        not_updated=[],
+        today=date(2026, 11, 10),
+    )
+    now = datetime(2026, 11, 10, 10, 0, tzinfo=ZoneInfo("Asia/Ho_Chi_Minh"))
+    keys = [it.key for it in build_agenda(snap, dev, cfg, now, cal)]
+    assert keys.index("RFID-30") < keys.index("RFID-2")
