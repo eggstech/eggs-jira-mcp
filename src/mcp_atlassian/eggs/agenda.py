@@ -599,6 +599,53 @@ def allowed_actions(issue: Issue, identity: Identity, cfg: EggsConfig) -> set[st
     return res
 
 
+def _unsplit_story_items(
+    snapshot: Snapshot, identity: Identity, cfg: EggsConfig
+) -> list[AgendaItem]:
+    """Stories in Analyzed with no Dev Task yet, told to the Story's assignee."""
+    username = (identity.username or "").lower()
+    if not username:
+        return []
+    by_project: dict[str, list[str]] = {}
+    for key, iss in snapshot.issues.items():
+        if (
+            iss.type != "story"
+            or iss.frozen
+            or iss.is_resolved
+            or (iss.assignee or "").lower() != username
+            or (cfg.status_logical(iss.status) or iss.status or "").lower()
+            not in ("analyzing", "analyzed")
+            or iss.dev_task_keys
+            or any(
+                child.parent_key == key and child.type == "dev_task"
+                for child in snapshot.issues.values()
+            )
+        ):
+            continue
+        by_project.setdefault(iss.project, []).append(key)
+    items: list[AgendaItem] = []
+    for proj in sorted(by_project):
+        keys = sorted(by_project[proj], key=_natural_key)
+        keys_str = ", ".join(keys)
+        items.append(
+            AgendaItem(
+                priority=7,
+                key=None,
+                project=proj,
+                title=(
+                    f"[{proj}] {len(keys)} Story đã phân tích xong, chưa chia Dev Task"
+                ),
+                say=(
+                    f"Story bạn đang giữ đã phân tích xong nhưng chưa có Dev Task: "
+                    f"{keys_str}. Cần chia việc: Dev tự tạo Dev Task cho phần "
+                    "của mình trước khi chuyển Ready For Dev."
+                ),
+                actions=[],
+            )
+        )
+    return items
+
+
 def build_agenda(
     snapshot: Snapshot,
     identity: Identity,
@@ -607,9 +654,11 @@ def build_agenda(
     cal: WorkCalendar,
 ) -> list[AgendaItem]:
     """Build a prioritized list of agenda items for the identity."""
-    # A user without any roles in any project has an empty agenda
+    unsplit_items = _unsplit_story_items(snapshot, identity, cfg)
+    # A user without any roles in any project only hears about the Stories
+    # they hold that still need splitting.
     if not identity.roles and not identity.is_lead:
-        return []
+        return unsplit_items
 
     items: list[AgendaItem] = []
     seen_keys: set[str] = set()
@@ -1253,40 +1302,6 @@ def build_agenda(
             )
         )
 
-    # Informational for Devs: Stories in Analyzed without Dev Tasks
-    for proj, roles in identity.roles.items():
-        if "dev" in roles:
-            unsplit_stories = [
-                k
-                for k, iss in snapshot.issues.items()
-                if iss.project == proj
-                and iss.type == "story"
-                and not iss.frozen
-                and not iss.is_resolved
-                and (cfg.status_logical(iss.status) or iss.status or "").lower()
-                in ("analyzing", "analyzed")
-                and not any(
-                    child.parent_key == k and child.type == "dev_task"
-                    for child in snapshot.issues.values()
-                )
-            ]
-            if unsplit_stories:
-                unsplit_stories.sort(key=lambda k: _natural_key(k))
-                count = len(unsplit_stories)
-                keys_str = ", ".join(unsplit_stories)
-                title = f"[{proj}] {count} Story đã phân tích xong, chưa chia việc"
-                say = f"{count} Story đã phân tích xong, chưa chia việc: {keys_str}"
-                items.append(
-                    AgendaItem(
-                        priority=7,
-                        key=None,
-                        project=proj,
-                        title=title,
-                        say=say,
-                        actions=[],
-                    )
-                )
-
     # Filter out projects where identity has no role
     # (except for the lead, who sees priority 1–2 items escalated to them)
     filtered_items: list[AgendaItem] = []
@@ -1299,6 +1314,8 @@ def build_agenda(
             filtered_items.append(it)
         elif identity.is_lead and it.priority in {1, 2}:
             filtered_items.append(it)
+    # The Story's assignee sees it whatever their role in the project.
+    filtered_items.extend(unsplit_items)
 
     # Sort items: by priority then natural key. For priority 1: L2/L1 before L0.
     def sort_key(it: AgendaItem) -> tuple[int, int, str, int]:

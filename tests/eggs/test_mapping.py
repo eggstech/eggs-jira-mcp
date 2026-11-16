@@ -758,3 +758,40 @@ def test_reported_at_written_as_jira_offset_format():
     dt = datetime(2026, 11, 17, 8, 30, 0, tzinfo=ZoneInfo("Asia/Ho_Chi_Minh"))
     payload = issue_fields_for_write(cfg, reported_at=dt)
     assert payload["customfield_reported_at"] == "2026-11-17T08:30:00.000+0700"
+
+
+def test_story_lists_dev_task_subtasks_except_cancelled(base_config):
+    raw = {
+        "key": "HMKPOS-10",
+        "fields": {
+            "summary": "Story",
+            "project": {"key": "HMKPOS"},
+            "issuetype": {"name": "Story", "subtask": False},
+            "status": {"name": "Analyzed"},
+            "subtasks": [
+                {
+                    "key": "HMKPOS-11",
+                    "fields": {
+                        "issuetype": {"name": "Dev Task"},
+                        "status": {"name": "Done"},
+                    },
+                },
+                {
+                    "key": "HMKPOS-12",
+                    "fields": {
+                        "issuetype": {"name": "Dev Task"},
+                        "status": {"name": "Cancelled"},
+                    },
+                },
+                {
+                    "key": "HMKPOS-13",
+                    "fields": {
+                        "issuetype": {"name": "Bug"},
+                        "status": {"name": "DEV To Do"},
+                    },
+                },
+            ],
+        },
+    }
+    issue = issue_from_json(raw, base_config)
+    assert issue.dev_task_keys == ("HMKPOS-11",)

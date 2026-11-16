@@ -255,6 +255,19 @@ def issue_from_json(raw: dict, cfg: EggsConfig) -> Issue:
 
     status_chg = status_changed_at(raw.get("changelog"), cfg)
     qc_history = qc_owner_history(raw.get("changelog"), cfg)
+    dev_task_types = set(cfg.issue_types.get("dev_task", ["Dev Task"]))
+    dev_task_keys = tuple(
+        str(sub.get("key"))
+        for sub in fields.get("subtasks") or []
+        if isinstance(sub, dict)
+        and sub.get("key")
+        and ((sub.get("fields") or {}).get("issuetype") or {}).get("name")
+        in dev_task_types
+        and cfg.status_logical(
+            ((sub.get("fields") or {}).get("status") or {}).get("name") or ""
+        )
+        != "cancelled"
+    )
     raw_qc = get_cf("qc_owner")
     qc_owner_key = (
         str(raw_qc.get("key") or raw_qc.get("name") or "") or None
@@ -293,6 +306,7 @@ def issue_from_json(raw: dict, cfg: EggsConfig) -> Issue:
         part=part,
         parent_type=parent_type,
         qc_owner=qc_owner,
+        dev_task_keys=dev_task_keys,
         qc_owner_key=qc_owner_key,
         qc_owner_history=qc_history,
         parent_key=parent_key,

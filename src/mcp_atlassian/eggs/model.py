@@ -44,6 +44,9 @@ class Issue:
     forecast_end: date | None = None
     slip_days: int | None = None
     unscheduled_count: int | None = None
+    # Story/Ad-hoc/Bug: keys of its Dev Task sub-tasks that are not Cancelled,
+    # including Done ones the snapshot no longer loads.
+    dev_task_keys: tuple[str, ...] = ()
     # Jira user key of qc_owner (JIRAUSERxxxxx, or the username for old users).
     qc_owner_key: str | None = None
     # User keys that held QC Owner before (from the changelog), oldest first.

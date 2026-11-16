@@ -68,6 +68,7 @@ def build_snapshot(
                 "parent",
                 "components",
                 "resolution",
+                "subtasks",
             ]
             + [f for f in cfg.fields.values() if f]
         )

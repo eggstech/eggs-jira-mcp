@@ -1757,42 +1757,30 @@ def test_agenda_bug_sub_in_dev_to_do_prioritized(cfg, cal):
     assert tools_bug == ["eggs_start"]
 
 
-def test_dev_sees_informational_item_for_unsplit_analyzed_stories(cfg, cal):
-    identity = Identity(
-        username="cuong.huynh",
-        display_name="Cuong Huynh",
-        roles={"EGGSBOX": {"dev"}},
-        is_lead=False,
-    )
-    now = datetime(2026, 11, 10, 10, 0, tzinfo=ZoneInfo("Asia/Ho_Chi_Minh"))
+def _unsplit_snapshot():
+    from dataclasses import replace
 
     s60 = _make_issue(
-        "EGGSBOX-60",
-        issue_type="story",
-        status="analyzing",
-        project="EGGSBOX",
-        summary="Story 60",
+        "EGGSBOX-60", issue_type="story", status="analyzing", assignee="quang.nguyen"
     )
     s61 = _make_issue(
-        "EGGSBOX-61",
-        issue_type="story",
-        status="analyzing",
-        project="EGGSBOX",
-        summary="Story 61",
+        "EGGSBOX-61", issue_type="story", status="analyzing", assignee="quang.nguyen"
     )
-    s62 = _make_issue(
-        "EGGSBOX-62",
-        issue_type="story",
-        status="analyzing",
-        project="EGGSBOX",
-        summary="Story 62",
+    # Đã chia: Dev Task Done không còn trong snapshot nhưng có trong sub-tasks
+    s62 = replace(
+        _make_issue(
+            "EGGSBOX-62",
+            issue_type="story",
+            status="analyzing",
+            assignee="quang.nguyen",
+        ),
+        dev_task_keys=("EGGSBOX-63",),
     )
-    snapshot = Snapshot(
-        issues={
-            s60.key: s60,
-            s61.key: s61,
-            s62.key: s62,
-        },
+    s64 = _make_issue(
+        "EGGSBOX-64", issue_type="story", status="analyzing", assignee="other.ba"
+    )
+    return Snapshot(
+        issues={s.key: s for s in (s60, s61, s62, s64)},
         flags={},
         escalations={},
         flows={},
@@ -1800,13 +1788,27 @@ def test_dev_sees_informational_item_for_unsplit_analyzed_stories(cfg, cal):
         not_updated=[],
         today=date(2026, 11, 10),
     )
-    agenda = build_agenda(snapshot, identity, cfg, now, cal)
-    assert len(agenda) == 1
-    it = agenda[0]
-    assert (
-        it.say
-        == "3 Story đã phân tích xong, chưa chia việc: EGGSBOX-60, EGGSBOX-61, EGGSBOX-62"
+
+
+def test_unsplit_analyzed_stories_go_to_story_assignee_only(cfg, cal):
+    now = datetime(2026, 11, 10, 10, 0, tzinfo=ZoneInfo("Asia/Ho_Chi_Minh"))
+    dev = Identity(
+        username="khang.huynh",
+        display_name="Khang",
+        roles={"EGGSBOX": {"dev"}},
+        is_lead=False,
     )
+    assert build_agenda(_unsplit_snapshot(), dev, cfg, now, cal) == []
+
+    # Assignee nhận dù không có vai trò nào trong dự án.
+    holder = Identity(
+        username="quang.nguyen", display_name="Quang", roles={}, is_lead=False
+    )
+    (it,) = build_agenda(_unsplit_snapshot(), holder, cfg, now, cal)
+    assert it.project == "EGGSBOX"
+    assert "EGGSBOX-60, EGGSBOX-61." in it.say
+    assert "EGGSBOX-62" not in it.say
+    assert "EGGSBOX-64" not in it.say
     assert it.actions == []
 
 
