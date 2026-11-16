@@ -13,7 +13,7 @@ from .calendar import WorkCalendar
 from .config import EggsConfig
 from .gateway import JiraError, JiraGateway
 from .identity import Identity
-from .mapping import issue_fields_for_write, issue_from_json
+from .mapping import issue_fields_for_write, issue_from_json, qc_owner_history
 from .model import Issue
 
 
@@ -3570,6 +3570,27 @@ class Actions:
             f"Estimate: {estimate}",
             f"Assignee: {effective_assignee}",
         ]
+        # Dev Task kế thừa QC Owner của issue cha; người QC tự chuyển nếu cần.
+        qc_field = self.cfg.fields.get("qc_owner")
+        inherited_qc = parent_issue.qc_owner if qc_field else None
+        if (
+            inherited_qc
+            and hasattr(self.gateway, "user_exists")
+            and not self.gateway.user_exists(inherited_qc)
+        ):
+            notes.append(
+                f"QC Owner {inherited_qc} của {parent_issue.key} không còn hoạt động "
+                "nên Dev Task để trống QC Owner."
+            )
+            inherited_qc = None
+        elif inherited_qc:
+            changes.append(f"QC Owner: {inherited_qc} (theo {parent_issue.key})")
+        elif qc_field and not parent_issue.qc_owner:
+            notes.append(
+                f"{parent_issue.key} chưa có QC Owner nên Dev Task để trống; khi "
+                f"gán QC Owner cho {parent_issue.key} thì đồng bộ xuống bằng "
+                "eggs_sync_qc_owner."
+            )
 
         if dry_run:
             return ActionResult(
@@ -3598,6 +3619,8 @@ class Actions:
                 "assignee": {"name": effective_assignee},
                 "timetracking": {"originalEstimate": estimate},
             }
+            if qc_field and inherited_qc:
+                fields[qc_field] = {"name": inherited_qc}
             if description:
                 fields["description"] = description
             created_key = self.gateway.create_issue(fields)
@@ -3609,6 +3632,142 @@ class Actions:
             ),
             changes=[f"Đã tạo Dev Task {created_key}", *changes],
             next_actions=["schedule"],
+        )
+
+    def sync_qc_owner(
+        self,
+        key: str,
+        *,
+        user: str | None = None,
+        user_roles: set[str] | None = None,
+        is_lead: bool = False,
+        dry_run: bool = True,
+    ) -> ActionResult:
+        """Đồng bộ QC Owner của issue cha xuống các Dev Task con đang mở.
+
+        Chỉ đổi Dev Task đang trống QC Owner hoặc còn giữ QC Owner cũ của issue
+        cha; Dev Task đã được chuyển cho người khác thì giữ nguyên.
+        """
+
+        def refuse(message: str) -> ActionResult:
+            return ActionResult(ok=False, message=message, changes=[], next_actions=[])
+
+        qc_field = self.cfg.fields.get("qc_owner")
+        if not qc_field:
+            return refuse("Thiếu cấu hình fields.qc_owner.")
+        try:
+            parent = self._get_issue(key)
+        except Exception:  # noqa: BLE001
+            return refuse(f"Không tìm thấy issue {key}.")
+        if parent.type not in ("story", "adhoc", "bug"):
+            return refuse(
+                f"{key} không phải Story, Ad-hoc Task hay Bug stand-alone; "
+                "hãy gọi với issue cha của Dev Task."
+            )
+        if parent.frozen:
+            return refuse(f"{key} đang bị đóng băng, không đồng bộ QC Owner.")
+        roles = set(user_roles or [])
+        is_parent_qc = bool(
+            user and parent.qc_owner and user.lower() == parent.qc_owner.lower()
+        )
+        if not (is_lead or is_parent_qc or roles & {"lead_ba", "qc"}):
+            return refuse(
+                f"Bạn không có quyền đồng bộ QC Owner của {key}. Cần là QC Owner "
+                f"của {key}, Lead BA, QC hoặc Lead."
+            )
+        if not parent.qc_owner:
+            return refuse(f"{key} chưa có QC Owner, hãy gán QC Owner cho {key} trước.")
+
+        former: set[str] = set()
+        try:
+            former = set(
+                qc_owner_history(
+                    {"histories": self.gateway.get_changelog(key)}, self.cfg
+                )
+            )
+        except Exception:  # noqa: BLE001 - without history only empty ones sync
+            former = set()
+
+        dev_task_type = self.cfg.issue_types.get("dev_task", ["Dev Task"])[0]
+        target = parent.qc_owner
+        to_update: list[tuple[str, str | None]] = []
+        kept: list[tuple[str, str]] = []
+        for raw in self.gateway.search(
+            f'parent = "{key}"',
+            fields=["issuetype", "status", "parent", "labels", qc_field],
+        ):
+            f = raw.get("fields", {})
+            if self.cfg.frozen_label in (f.get("labels") or []):
+                continue
+            if (f.get("parent") or {}).get("key") not in (None, key):
+                continue
+            if (f.get("issuetype") or {}).get("name") != dev_task_type:
+                continue
+            st = self.cfg.status_logical((f.get("status") or {}).get("name", ""))
+            if st in ("done", "cancelled"):
+                continue
+            raw_qc = f.get(qc_field)
+            name = raw_qc.get("name") if isinstance(raw_qc, dict) else raw_qc
+            ukey = raw_qc.get("key") if isinstance(raw_qc, dict) else raw_qc
+            child = str(raw.get("key"))
+            if not name:
+                to_update.append((child, None))
+            elif name.lower() == target.lower():
+                continue
+            elif name in former or (ukey and ukey in former):
+                to_update.append((child, name))
+            else:
+                kept.append((child, name))
+
+        changes = [
+            f"{child}: QC Owner {old or '(trống)'} → {target}"
+            for child, old in to_update
+        ]
+        notes = [
+            f"Giữ nguyên {child} (QC Owner {name} đã được chuyển riêng)."
+            for child, name in kept
+        ]
+        if not to_update:
+            return ActionResult(
+                ok=True,
+                message=" ".join(
+                    [f"Dev Task dưới {key} đã đúng QC Owner {target}.", *notes]
+                ),
+                changes=[],
+                next_actions=[],
+            )
+        if dry_run:
+            return ActionResult(
+                ok=True,
+                message=" ".join(
+                    [
+                        f"[Dry-run] Sẽ đổi QC Owner của {len(to_update)} Dev Task "
+                        f"dưới {key} sang {target}. Hỏi người dùng xác nhận rồi gọi "
+                        "lại với dry_run=false.",
+                        *notes,
+                    ]
+                ),
+                changes=changes,
+                next_actions=["sync_qc_owner"],
+            )
+        done: list[str] = []
+        failed: list[str] = []
+        for child, old in to_update:
+            try:
+                self.gateway.update_fields(
+                    child, {qc_field: {"name": target}}, notify_users=False
+                )
+                done.append(f"{child}: QC Owner {old or '(trống)'} → {target}")
+            except Exception as exc:  # noqa: BLE001
+                failed.append(f"{child}: {exc}")
+        message = f"Đã đổi QC Owner của {len(done)} Dev Task dưới {key} sang {target}."
+        if failed:
+            message += f" Lỗi: {'; '.join(failed)}."
+        return ActionResult(
+            ok=not failed,
+            message=" ".join([message, *notes]),
+            changes=done,
+            next_actions=[],
         )
 
     def create_component(

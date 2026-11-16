@@ -71,10 +71,10 @@ def escalate(
         if issue.status in {"ready_for_qc", "testing"}:
             if issue.type in ("adhoc", "bug"):
                 l0_candidate = issue.qc_owner
-            elif (issue.parent_type in ("story", "adhoc")) or (
-                story and story.type in ("story", "adhoc")
+            elif (issue.parent_type in ("story", "adhoc", "bug")) or (
+                story and story.type in ("story", "adhoc", "bug")
             ):
-                l0_candidate = story.qc_owner if story else None
+                l0_candidate = issue.qc_owner or (story.qc_owner if story else None)
             else:
                 l0_candidate = None
         else:

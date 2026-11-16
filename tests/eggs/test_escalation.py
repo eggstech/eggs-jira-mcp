@@ -308,12 +308,12 @@ def test_subtask_in_qc_under_adhoc_owned_by_parent_qc_owner(cal, cfg):
     assert esc2.level == 0
     assert esc2.owner == "qc.adhoc_tester"
 
-    # Sub-task under Bug stand-alone in ready_for_qc -> parent is NOT Story or Adhoc -> L0 owner falls back to epic assignee
+    # Dev Task under Bug stand-alone in ready_for_qc -> L0 owner is the Bug's QC Owner
     bug_parent = _make_issue(
         key="PROJ-BUG",
         issue_type="bug",
         assignee="dev.worker",
-        qc_owner="qc.should_not_use",
+        qc_owner="qc.bug_tester",
     )
     sub_under_bug = _make_issue(
         key="PROJ-23",
@@ -328,7 +328,7 @@ def test_subtask_in_qc_under_adhoc_owned_by_parent_qc_owner(cal, cfg):
     )
     assert esc3 is not None
     assert esc3.level == 0
-    assert esc3.owner == "epic.owner"
+    assert esc3.owner == "qc.bug_tester"
 
 
 def test_story_flag_owned_by_story_assignee(cal, cfg):

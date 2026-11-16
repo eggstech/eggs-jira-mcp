@@ -76,6 +76,32 @@ def status_changed_at(
     return max(status_changes)
 
 
+def qc_owner_history(
+    raw_changelog: dict | None, cfg: EggsConfig | None = None
+) -> tuple[str, ...]:
+    """User keys QC Owner was changed away from, oldest change first."""
+    if not raw_changelog or not isinstance(raw_changelog, dict):
+        return ()
+    fid = cfg.fields.get("qc_owner") if cfg is not None else None
+    histories = sorted(
+        (h for h in raw_changelog.get("histories") or [] if isinstance(h, dict)),
+        key=lambda h: str(h.get("created") or ""),
+    )
+    previous: list[str] = []
+    for history in histories:
+        for item in history.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            if not (
+                (fid and item.get("fieldId") == fid) or item.get("field") == "QC Owner"
+            ):
+                continue
+            old = item.get("from")
+            if old and old not in previous:
+                previous.append(str(old))
+    return tuple(previous)
+
+
 def _parse_date(val: Any) -> date | None:
     if isinstance(val, date) and not isinstance(val, datetime):
         return val
@@ -202,7 +228,7 @@ def issue_from_json(raw: dict, cfg: EggsConfig) -> Issue:
     part = _parse_option(get_cf("part"))
     qc_owner = (
         _parse_user(get_cf("qc_owner"))
-        if issue_type in ("story", "adhoc", "bug")
+        if issue_type in ("story", "adhoc", "bug", "dev_task")
         else None
     )
     reschedule_requester = _parse_user(get_cf("reschedule_requester"))
@@ -228,6 +254,13 @@ def issue_from_json(raw: dict, cfg: EggsConfig) -> Issue:
     blocked = is_flagged or (blocked_by is not None)
 
     status_chg = status_changed_at(raw.get("changelog"), cfg)
+    qc_history = qc_owner_history(raw.get("changelog"), cfg)
+    raw_qc = get_cf("qc_owner")
+    qc_owner_key = (
+        str(raw_qc.get("key") or raw_qc.get("name") or "") or None
+        if qc_owner and isinstance(raw_qc, dict)
+        else qc_owner
+    )
 
     resolution = _parse_option(fields.get("resolution"))
     report_source_raw = get_cf("report_source")
@@ -260,6 +293,8 @@ def issue_from_json(raw: dict, cfg: EggsConfig) -> Issue:
         part=part,
         parent_type=parent_type,
         qc_owner=qc_owner,
+        qc_owner_key=qc_owner_key,
+        qc_owner_history=qc_history,
         parent_key=parent_key,
         epic_key=epic_key,
         created=created,

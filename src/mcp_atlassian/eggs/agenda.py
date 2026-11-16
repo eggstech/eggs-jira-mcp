@@ -904,7 +904,7 @@ def build_agenda(
             parent = snapshot.issues.get(issue.parent_key) if issue.parent_key else None
             target_qc = issue.qc_owner or (
                 parent.qc_owner
-                if parent and parent.type in ("story", "adhoc")
+                if parent and parent.type in ("story", "adhoc", "bug")
                 else None
             )
             if target_qc and target_qc == identity.username:
@@ -1196,6 +1196,62 @@ def build_agenda(
                 )
             )
             seen_keys.add(key)
+
+    # Dev Tasks whose QC Owner is empty or still the parent's former QC Owner
+    # (e.g. QC Owner changed by hand on Jira): ask the parent's QC Owner or the
+    # Lead BA to confirm a sync.
+    username = (identity.username or "").lower()
+    stale_by_parent: dict[str, list[str]] = {}
+    for key, child in snapshot.issues.items():
+        if child.type != "dev_task" or child.is_resolved or child.frozen:
+            continue
+        parent = snapshot.issues.get(child.parent_key) if child.parent_key else None
+        if (
+            parent is None
+            or parent.type not in ("story", "adhoc", "bug")
+            or parent.is_resolved
+            or parent.frozen
+            or not parent.qc_owner
+        ):
+            continue
+        if child.qc_owner and (
+            child.qc_owner.lower() == parent.qc_owner.lower()
+            or not parent.held_qc_before(child)
+        ):
+            continue
+        stale_by_parent.setdefault(parent.key, []).append(key)
+    for parent_key in sorted(stale_by_parent, key=_natural_key):
+        parent = snapshot.issues[parent_key]
+        proj_roles = identity.roles.get(parent.project, set())
+        if not (
+            "lead_ba" in proj_roles
+            or (parent.qc_owner and parent.qc_owner.lower() == username)
+        ):
+            continue
+        children = sorted(stale_by_parent[parent_key], key=_natural_key)
+        items.append(
+            AgendaItem(
+                priority=6,
+                key=parent_key,
+                project=parent.project,
+                title=(
+                    f"[{parent_key}] {len(children)} Dev Task chưa theo QC Owner "
+                    f"{parent.qc_owner}"
+                ),
+                say=(
+                    f"{parent_key} có QC Owner {parent.qc_owner} nhưng Dev Task "
+                    f"{', '.join(children)} còn trống hoặc còn QC Owner cũ. Đồng bộ "
+                    "không? (chạy dry-run cho người dùng xem trước)"
+                ),
+                actions=[
+                    SuggestedAction(
+                        tool="eggs_sync_qc_owner",
+                        args={"key": parent_key, "dry_run": True},
+                        missing=[],
+                    )
+                ],
+            )
+        )
 
     # Informational for Devs: Stories in Analyzed without Dev Tasks
     for proj, roles in identity.roles.items():

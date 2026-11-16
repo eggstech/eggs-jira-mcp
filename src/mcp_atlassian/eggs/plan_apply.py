@@ -511,6 +511,13 @@ def apply_plan(
                 record_error(flow, story_key, exc)
 
         # 4e. Dev Tasks under this Story
+        qc_fid = cfg.fields.get("qc_owner")
+        old_story_qc = (
+            _name(_fields(matched_story).get(qc_fid))
+            if qc_fid and matched_story is not None and not created_now
+            else None
+        )
+        story_qc = flow.qc or old_story_qc
         try:
             if not story_key and not dry_run:
                 raise JiraError("Story chưa có key để tạo Dev Task")
@@ -527,6 +534,8 @@ def apply_plan(
                         part_field_id,
                         "timetracking",
                         "timeoriginalestimate",
+                        "labels",
+                        *([qc_fid] if qc_fid else []),
                     ],
                 )
             for part in flow.parts:
@@ -643,6 +652,11 @@ def apply_plan(
                         dt_payload["timetracking"] = {
                             "originalEstimate": part.estimate.strip()
                         }
+                    if qc_fid and story_qc:
+                        if not hasattr(gateway, "user_exists") or gateway.user_exists(
+                            story_qc
+                        ):
+                            dt_payload[qc_fid] = {"name": story_qc}
 
                     part_key = gateway.create_issue(dt_payload)
                     part.key = part_key
@@ -651,6 +665,44 @@ def apply_plan(
                     changes.append(
                         f"Tạo Dev Task mới {part_key}: [{part.part}] {flow.summary}"
                     )
+            # Dev Tasks inherit the Story's QC Owner: fill empty ones and move
+            # the ones still on the Story's previous QC Owner; keep hand-made
+            # transfers. Dry-run lists them so the user confirms first.
+            if qc_fid and story_qc and story_key:
+                dev_task_types = set(cfg.issue_types.get("dev_task", ["Dev Task"]))
+                for cand in candidates:
+                    c_fields = _fields(cand)
+                    c_type = (c_fields.get("issuetype") or {}).get("name")
+                    if c_type and c_type not in dev_task_types:
+                        continue
+                    c_status = cfg.status_logical(_status_name(cand))
+                    if c_status in ("done", "cancelled"):
+                        continue
+                    if cfg.frozen_label in (c_fields.get("labels") or []):
+                        continue
+                    dt_qc = _name(c_fields.get(qc_fid))
+                    dt_low = (dt_qc or "").lower()
+                    if dt_low == story_qc.lower() or (
+                        dt_qc and dt_low != (old_story_qc or "").lower()
+                    ):
+                        continue
+                    line = (
+                        f"Dev Task {cand.get('key')}: QC Owner "
+                        f"{dt_qc or '(trống)'} → {story_qc} (theo Story {story_key})"
+                    )
+                    if dry_run:
+                        changes.append(f"[Dry-run] {line}")
+                        continue
+                    try:
+                        gateway.update_fields(
+                            str(cand.get("key")),
+                            {qc_fid: {"name": story_qc}},
+                            notify_users=False,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - không chặn Story
+                        warnings.append(f"Chưa đổi được QC Owner {line}: {exc}")
+                        continue
+                    changes.append(line)
         except Exception as exc:  # noqa: BLE001
             record_error(flow, story_key, exc)
 

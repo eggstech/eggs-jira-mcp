@@ -107,6 +107,7 @@ WRITE_EGGS_TOOL_NAMES = frozenset(
         "eggs_update_description",
         "eggs_comment",
         "eggs_attach_url",
+        "eggs_sync_qc_owner",
     }
 )
 
@@ -2603,6 +2604,53 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
         actions = Actions(user_gw, cfg, WorkCalendar(cfg.holidays))
         res = await asyncio.to_thread(
             actions.add_comment, key.strip().upper(), text, dry_run=dry_run
+        )
+        return json.dumps(action_result_to_dict(res), indent=2, ensure_ascii=False)
+
+    @server.tool(tags=write_tags, annotations={"title": "EGGS Sync QC Owner"})
+    @eggs_check_write_access
+    @eggs_structured_errors
+    async def eggs_sync_qc_owner(
+        ctx: Context,
+        key: Annotated[
+            str,
+            Field(description="Story, Ad-hoc Task hoặc Bug stand-alone (issue cha)"),
+        ],
+        *,
+        dry_run: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Mặc định true: chỉ liệt kê Dev Task sẽ đổi. Gọi lại với false "
+                    "sau khi người dùng xác nhận"
+                ),
+                default=True,
+            ),
+        ] = True,
+    ) -> str:
+        """Đồng bộ QC Owner của issue cha xuống các Dev Task con đang mở.
+
+        Dùng khi QC Owner của Story/Ad-hoc Task/Bug stand-alone vừa được gán hoặc
+        đổi (kể cả đổi tay trên Jira). Chỉ đổi Dev Task đang trống hoặc còn giữ QC
+        Owner cũ; Dev Task đã chuyển riêng cho người khác thì giữ nguyên. Luôn chạy
+        dry-run, cho người dùng xem danh sách và xác nhận rồi mới ghi.
+        """
+        cfg = await asyncio.to_thread(load_config)
+        user_gw = await get_user_gateway(ctx, write=True)
+        roles_gw = await asyncio.to_thread(get_roles_reader, cfg)
+        ident = await asyncio.to_thread(
+            resolve_identity, user_gw, roles_gw, cfg, _identity_cache
+        )
+        issue_key = key.strip().upper()
+        project = issue_key.rsplit("-", 1)[0]
+        actions = Actions(user_gw, cfg, WorkCalendar(cfg.holidays))
+        res = await asyncio.to_thread(
+            actions.sync_qc_owner,
+            issue_key,
+            user=ident.username,
+            user_roles=ident.roles.get(project, set()),
+            is_lead=ident.is_lead,
+            dry_run=dry_run,
         )
         return json.dumps(action_result_to_dict(res), indent=2, ensure_ascii=False)
 

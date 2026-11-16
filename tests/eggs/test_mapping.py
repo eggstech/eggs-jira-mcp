@@ -237,7 +237,7 @@ def test_mapping_issue_flow_fixture(base_config):
     assert issue.actor_code == "CH"
     assert issue.part == "BE"
     assert issue.parent_type == "story"
-    assert issue.qc_owner is None  # work items keep None
+    assert issue.qc_owner == "qc.tester"  # Dev Task keeps its own QC Owner
     assert issue.is_work_item is True
     assert issue.parent_key == "HMKLOYAL-100"
     assert issue.epic_key == "HMKLOYAL-50"

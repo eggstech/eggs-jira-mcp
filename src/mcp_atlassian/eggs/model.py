@@ -44,6 +44,20 @@ class Issue:
     forecast_end: date | None = None
     slip_days: int | None = None
     unscheduled_count: int | None = None
+    # Jira user key of qc_owner (JIRAUSERxxxxx, or the username for old users).
+    qc_owner_key: str | None = None
+    # User keys that held QC Owner before (from the changelog), oldest first.
+    qc_owner_history: tuple[str, ...] = ()
+
+    def held_qc_before(self, other: Issue) -> bool:
+        """True if other's QC Owner is someone who held this issue's QC Owner before."""
+        return bool(
+            self.qc_owner_history
+            and (
+                (other.qc_owner_key and other.qc_owner_key in self.qc_owner_history)
+                or (other.qc_owner and other.qc_owner in self.qc_owner_history)
+            )
+        )
 
     @property
     def is_resolved(self) -> bool:

@@ -564,6 +564,7 @@ def test_agenda_orders_by_priority(cfg, cal):
         status="ready_for_qc",
         parent_key="RFID-4S",
         summary="Ready for QC",
+        qc_owner="alice",
     )
     # Priority 5: Epic ready for UAT for lead_ba
     iss5_epic = _make_issue("RFID-5E", issue_type="epic", status="in_progress")
@@ -856,10 +857,11 @@ def test_agenda_qc_queue_uses_story_qc_owner(cfg, cal):
     )
 
     agenda = build_agenda(snapshot, identity, cfg, now, cal)
-    assert len(agenda) == 1
-    assert agenda[0].key == "RFID-T1"
-    assert agenda[0].priority == 4
-    assert any(act.tool == "eggs_qc_start" for act in agenda[0].actions)
+    # RFID-T1 has no QC Owner of its own: it falls back to the Story's.
+    queue = [a for a in agenda if a.priority == 4]
+    assert len(queue) == 1
+    assert queue[0].key == "RFID-T1"
+    assert any(act.tool == "eggs_qc_start" for act in queue[0].actions)
 
 
 def test_agenda_qc_queue_bug_standalone_routed_to_own_qc_owner(cfg, cal):

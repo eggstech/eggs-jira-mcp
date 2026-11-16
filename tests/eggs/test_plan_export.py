@@ -322,6 +322,7 @@ def test_export_apply_round_trip_noop():
                     "customfield_10701": {"value": "BE"},
                     "assignee": {"name": "dev.user"},
                     "timetracking": {"originalEstimate": "1d"},
+                    "customfield_10110": {"name": "qc.user"},
                 },
             },
         },
