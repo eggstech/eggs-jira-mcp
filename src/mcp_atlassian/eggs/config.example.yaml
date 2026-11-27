@@ -59,6 +59,11 @@ create_roles:
     - dev
     - lead_ba
 
+# UAT Sign-off chỉ qua khi Story có card Release (Ad-hoc Task) đã Done.
+# Phải khớp danh sách project trong JMWE validator của EGGS - Flow.
+release_gate_projects:
+  - EGGSBOX
+
 component_roles:
   - lead_ba
   - qc
@@ -69,6 +74,7 @@ link_types:
   relates: "Relates"
   duplicates: "Duplicate"
   blocks: "Blocks"
+  release: "Release"  # card [Release] releases Story
 
 # Fixed-date Vietnam public holidays for 2026.
 # NOTE: Lunar New Year (Tết Âm Lịch) and Hung Kings Commemoration (Giỗ Tổ Hùng Vương)

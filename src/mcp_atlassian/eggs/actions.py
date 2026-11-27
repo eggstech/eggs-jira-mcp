@@ -2163,6 +2163,24 @@ class Actions:
                     next_actions=[],
                 )
 
+        if action == "signoff":
+            missing_release = self._release_gate_missing(
+                [s.key for s in target_stories]
+            )
+            if missing_release:
+                return ActionResult(
+                    ok=False,
+                    message=(
+                        "Chưa ký UAT được: Story chưa deploy production "
+                        "(cần card Release đã Done): "
+                        + "; ".join(missing_release)
+                        + ". Dev tạo card bằng eggs_release, log work merge/"
+                        "deploy rồi eggs_finish card đó."
+                    ),
+                    changes=[],
+                    next_actions=["eggs_release"],
+                )
+
         changes = [f"UAT {action} cho {s.key}" for s in target_stories]
         if dry_run:
             return ActionResult(
@@ -2201,6 +2219,225 @@ class Actions:
             changes=changes,
             next_actions=[],
         )
+
+    # -------------------------------------------------------------------------
+    # Release card: merge / conflict / deploy work after QC (27/11)
+    # -------------------------------------------------------------------------
+
+    def _release_cards(self, raw: dict) -> list[tuple[str, str]]:
+        """(key, logical status) of Ad-hoc Tasks linked to raw by type Release."""
+        link_name = self.cfg.link_types.get("release", "Release")
+        adhoc_names = {
+            n.lower() for n in self.cfg.issue_types.get("adhoc", ["Ad-hoc Task"])
+        }
+        cards: list[tuple[str, str]] = []
+        for link in (raw.get("fields") or {}).get("issuelinks") or []:
+            if (link.get("type") or {}).get("name") != link_name:
+                continue
+            other = link.get("outwardIssue") or link.get("inwardIssue") or {}
+            f = other.get("fields") or {}
+            if ((f.get("issuetype") or {}).get("name") or "").lower() not in (
+                adhoc_names
+            ):
+                continue
+            status = (f.get("status") or {}).get("name") or ""
+            logical = self.cfg.status_logical(status) or status
+            cards.append((other.get("key", ""), logical))
+        return cards
+
+    def _release_gate_missing(self, story_keys: list[str]) -> list[str]:
+        """Stories (in a gated project) without a Done Release card, with why."""
+        missing: list[str] = []
+        for key in story_keys:
+            if key.split("-")[0].upper() not in self.cfg.release_gate_projects:
+                continue
+            cards = self._release_cards(self.gateway.get_issue(key))
+            # A redeploy (after a UAT fail) is a new card: an older Done card
+            # must not unlock sign-off while the new one is still open.
+            open_cards = [k for k, st in cards if st not in ("done", "cancelled")]
+            if open_cards:
+                missing.append(
+                    f"{key} (card Release {', '.join(open_cards)} chưa Done)"
+                )
+            elif not any(st == "done" for _, st in cards):
+                missing.append(f"{key} (chưa có card Release)")
+        return missing
+
+    def release(
+        self,
+        stories: list[str],
+        *,
+        release: str | None = None,
+        summary: str | None = None,
+        estimate: str | None = None,
+        deploy_date: date | None = None,
+        creator: str | None = None,
+        creator_roles: set[str] | None = None,
+        is_lead: bool = False,
+        dry_run: bool = False,
+    ) -> ActionResult:
+        """Create (or extend) an Ad-hoc Task [Release] that releases Stories."""
+
+        def refuse(message: str, missing: list[str] | None = None) -> ActionResult:
+            return ActionResult(
+                ok=False,
+                message=message,
+                changes=[],
+                next_actions=[],
+                missing=missing or [],
+            )
+
+        keys = list(dict.fromkeys(k.strip().upper() for k in stories if k.strip()))
+        if not keys:
+            return refuse("Cần ít nhất một Story để release.", ["stories"])
+        projects = {k.split("-")[0] for k in keys}
+        if len(projects) != 1:
+            return refuse(
+                "Các Story phải cùng một dự án (mỗi dự án một card Release): "
+                + ", ".join(keys)
+            )
+        project = projects.pop()
+        if project not in self.cfg.projects:
+            return refuse(f"Dự án {project} không có trong cấu hình.")
+        roles = set(creator_roles or [])
+        if not is_lead and not roles & {"dev", "lead_ba"}:
+            return refuse(f"Chỉ Dev (hoặc BA/Lead) của {project} mới tạo card Release.")
+
+        allowed = {"ready_for_uat", "client_uat"}
+        bad: list[str] = []
+        existing: dict[str, list[tuple[str, str]]] = {}
+        for k in keys:
+            try:
+                raw, iss = self._get_raw_and_issue(k)
+            except Exception:  # noqa: BLE001
+                return refuse(f"Không tìm thấy Story {k}.")
+            if iss.type != "story":
+                return refuse(f"{k} không phải Story (card Release chỉ gắn Story).")
+            if iss.status not in allowed:
+                label = self.cfg.statuses.get(iss.status, iss.status)
+                bad.append(f"{k} ({label})")
+            existing[k] = self._release_cards(raw)
+        if bad:
+            return refuse(
+                "Chỉ release Story đã QC Pass (Ready For UAT hoặc Wait For Review). "
+                "Chưa đủ điều kiện: " + ", ".join(bad) + "."
+            )
+
+        link_name = self.cfg.link_types.get("release", "Release")
+        changes: list[str] = []
+        card_key: str | None = None
+        if release:
+            card_key = release.strip().upper()
+            try:
+                card = self._get_issue(card_key)
+            except Exception:  # noqa: BLE001
+                return refuse(f"Không tìm thấy card Release {card_key}.")
+            if (
+                card.type != "adhoc"
+                or card.project != project
+                or not card.summary.strip().lower().startswith("[release]")
+            ):
+                return refuse(
+                    f"{card_key} phải là Ad-hoc Task [Release] của dự án {project}."
+                )
+            if card.is_resolved:
+                return refuse(
+                    f"Card {card_key} đã {card.status}; tạo card Release mới "
+                    "cho lần deploy này (bỏ tham số release)."
+                )
+            to_link = [k for k in keys if card_key not in {c for c, _ in existing[k]}]
+            if not to_link:
+                return refuse(f"Các Story đã gắn với {card_key}.")
+        else:
+            to_link = keys
+            title = (summary or "").strip() or ("Deploy " + ", ".join(keys))
+            if not title.lower().startswith("[release]"):
+                title = f"[Release] {title}"
+            changes.append(f"Tạo Ad-hoc Task: {title} (người làm: {creator})")
+        changes += [f"Link {card_key or 'card mới'} releases {k}" for k in to_link]
+        schedule_day = deploy_date or self._today()
+        if not release and estimate:
+            changes.append(f"Lên lịch {schedule_day.isoformat()}, estimate {estimate}")
+
+        notes = [
+            f"{k} đã có card Release {', '.join(c for c, _ in existing[k])}"
+            for k in to_link
+            if existing[k]
+        ]
+        if release and (estimate or deploy_date):
+            notes.append(f"bỏ qua estimate/deploy_date vì {card_key} đã có lịch riêng")
+        if dry_run:
+            msg = f"[Dry-run] Sẽ release {len(to_link)} Story của {project}."
+            if notes:
+                msg += " Lưu ý: " + "; ".join(notes) + "."
+            return ActionResult(ok=True, message=msg, changes=changes, next_actions=[])
+
+        if not release:
+            description = (
+                "Card Release: merge, xử lý conflict, deploy production.\n"
+                "Story: " + ", ".join(keys) + "\n"
+                "Log work merge/deploy vào card này rồi Finish; Story chỉ UAT "
+                "Sign-off được khi card này Done."
+            )
+            card_key = self._find_recently_created_issue(
+                project, title, creator, assignee=creator
+            )
+            if not card_key:
+                fields: dict[str, Any] = {
+                    "project": {"key": project},
+                    "issuetype": {
+                        "name": self.cfg.issue_types.get("adhoc", ["Ad-hoc Task"])[0]
+                    },
+                    "summary": title,
+                    "description": description,
+                }
+                if creator:
+                    fields["assignee"] = {"name": creator}
+                card_key = self.gateway.create_issue(fields)
+        if card_key is None:
+            return refuse("Không tạo được card Release.")
+        # A retry finds the card created last time: skip Stories linked already.
+        to_link = [k for k in to_link if card_key not in {c for c, _ in existing[k]}]
+        linked: list[str] = []
+        for k in to_link:
+            try:
+                # Jira REST: inwardIssue gets the outward phrase, so
+                # "<card> releases <story>".
+                self.gateway.link(link_name, inward_key=card_key, outward_key=k)
+                linked.append(k)
+            except Exception as exc:  # noqa: BLE001
+                return ActionResult(
+                    ok=False,
+                    message=(
+                        f"Card {card_key}: chưa link được tới {k} "
+                        f"({exc}). Đã link: {', '.join(linked) or 'chưa có'}. "
+                        f"Thử lại với release={card_key} để không tạo card mới."
+                    ),
+                    changes=[f"Card Release {card_key}"],
+                    next_actions=[],
+                )
+
+        done = [f"Card Release {card_key}"] + [
+            f"{card_key} releases {k}" for k in linked
+        ]
+        next_steps = "eggs_start, log work merge/deploy, eggs_finish"
+        if not release and estimate:
+            sched = self.schedule(card_key, schedule_day, schedule_day, estimate)
+            if sched.ok:
+                done.append(f"Lên lịch {schedule_day.isoformat()} ({estimate})")
+            else:
+                next_steps = "eggs_schedule, " + next_steps
+                done.append(f"Chưa lên lịch: {sched.message}")
+        elif not release:
+            next_steps = "eggs_schedule, " + next_steps
+        msg = (
+            f"Đã gắn {', '.join(linked)} vào card Release {card_key}. "
+            f"Tiếp theo trên {card_key}: {next_steps}. "
+            "Story chỉ UAT Sign-off được khi card này Done."
+        )
+        if notes:
+            msg += " Lưu ý: " + "; ".join(notes) + "."
+        return ActionResult(ok=True, message=msg, changes=done, next_actions=[])
 
     # -------------------------------------------------------------------------
     # Lead-BA

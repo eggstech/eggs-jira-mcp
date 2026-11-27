@@ -99,6 +99,8 @@ class EggsConfig:
         }
     )
     component_roles: list[str] = field(default_factory=lambda: ["lead_ba", "qc"])
+    # 27/11: UAT Sign-off needs a Done Release card (JMWE validator on EGGS - Flow).
+    release_gate_projects: list[str] = field(default_factory=lambda: ["EGGSBOX"])
 
     def __post_init__(self) -> None:
         if self.roles:
@@ -231,6 +233,18 @@ def _apply_webhooks_file(
     return lead_chat_webhook, new_projects
 
 
+def _release_gate_projects(data: dict[str, Any]) -> list[str]:
+    """Project keys whose UAT Sign-off needs a Done Release card."""
+    raw = data.get("release_gate_projects", ["EGGSBOX"])
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise ValueError("'release_gate_projects' must be a list of project keys")
+    return [str(k).strip().upper() for k in raw if str(k).strip()]
+
+
 def load_config(path: str | None = None) -> EggsConfig:
     """Load EggsConfig from a YAML file path or EGGS_CONFIG env var."""
     if not path:
@@ -299,8 +313,16 @@ def load_config(path: str | None = None) -> EggsConfig:
         msg = f"Missing required link types in 'link_types': {sorted(missing_links)}"
         raise ValueError(msg)
     link_types_data.setdefault("blocks", "Blocks")
+    link_types_data.setdefault("release", "Release")
 
-    valid_link_values = {"Blocks", "Causes", "Duplicate", "Interrupts", "Relates"}
+    valid_link_values = {
+        "Blocks",
+        "Causes",
+        "Duplicate",
+        "Interrupts",
+        "Relates",
+        "Release",
+    }
     for lt_key, lt_val in link_types_data.items():
         if lt_val not in valid_link_values:
             logger.warning(
@@ -399,4 +421,5 @@ def load_config(path: str | None = None) -> EggsConfig:
             },
         ),
         component_roles=data.get("component_roles", ["lead_ba", "qc"]),
+        release_gate_projects=_release_gate_projects(data),
     )

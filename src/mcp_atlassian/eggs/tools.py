@@ -96,6 +96,7 @@ WRITE_EGGS_TOOL_NAMES = frozenset(
         "eggs_flow_reschedule",
         "eggs_story_step",
         "eggs_uat",
+        "eggs_release",
         "eggs_decide_reschedule",
         "eggs_cancel",
         "eggs_end_day",
@@ -1901,6 +1902,100 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
             note=note,
             story_keys=stories,
             bugs=bugs,
+            dry_run=dry_run,
+        )
+        if res.ok and not dry_run:
+            now = datetime.now(ZoneInfo(cfg.timezone))
+            res = await asyncio.to_thread(
+                _attach_next_agenda_item, res, user_gw, ident, cfg, cal, now
+            )
+        return json.dumps(action_result_to_dict(res), indent=2, ensure_ascii=False)
+
+    @server.tool(tags=write_tags, annotations={"title": "EGGS Release"})
+    @eggs_check_write_access
+    @eggs_structured_errors
+    async def eggs_release(
+        ctx: Context,
+        stories: Annotated[
+            list[str],
+            Field(
+                description=(
+                    "Các Story cùng dự án đã QC Pass (Ready For UAT/Wait For "
+                    "Review) sẽ deploy production trong lần này"
+                )
+            ),
+        ],
+        release: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Card Release đang mở để gắn thêm Story; bỏ trống thì tạo "
+                    "Ad-hoc Task [Release] mới"
+                ),
+                default=None,
+            ),
+        ] = None,
+        summary: Annotated[
+            str | None,
+            Field(
+                description="Tiêu đề card mới (tự thêm tiền tố [Release])",
+                default=None,
+            ),
+        ] = None,
+        estimate: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Estimate merge/deploy (vd. 1h): có thì lên lịch card "
+                    "ngay vào deploy_date"
+                ),
+                default=None,
+            ),
+        ] = None,
+        deploy_date: Annotated[
+            str | None,
+            Field(
+                description="Ngày deploy YYYY-MM-DD (mặc định hôm nay)", default=None
+            ),
+        ] = None,
+        *,
+        dry_run: Annotated[
+            bool, Field(description="Chạy thử nghiệm không ghi", default=False)
+        ] = False,
+    ) -> str:
+        """Tạo card Release (Ad-hoc Task) cho việc merge/xử lý conflict/deploy.
+
+        Card link 'releases' tới các Story; Dev log work merge/deploy vào card
+        rồi eggs_finish. Story ở dự án bật release gate chỉ UAT Sign-off được
+        khi có card Release đã Done.
+        """
+        cfg = await asyncio.to_thread(load_config)
+        user_gw = await get_user_gateway(ctx, write=True)
+        roles_gw = await asyncio.to_thread(get_roles_reader, cfg)
+        ident = await asyncio.to_thread(
+            resolve_identity, user_gw, roles_gw, cfg, _identity_cache
+        )
+        day = None
+        if deploy_date:
+            try:
+                day = date.fromisoformat(deploy_date)
+            except ValueError:
+                return _structured_error(
+                    f"deploy_date '{deploy_date}' không đúng dạng YYYY-MM-DD."
+                )
+        proj = (stories[0].strip().split("-")[0] if stories else "").upper()
+        cal = WorkCalendar(cfg.holidays)
+        actions = Actions(user_gw, cfg, cal)
+        res = await asyncio.to_thread(
+            actions.release,
+            stories,
+            release=release,
+            summary=summary,
+            estimate=estimate,
+            deploy_date=day,
+            creator=ident.username,
+            creator_roles=ident.roles.get(proj, set()),
+            is_lead=ident.is_lead,
             dry_run=dry_run,
         )
         if res.ok and not dry_run:

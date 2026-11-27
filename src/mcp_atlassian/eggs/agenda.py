@@ -117,6 +117,17 @@ INTENTS: list[Intent] = [
         required=["key", "time_spent", "note"],
     ),
     Intent(
+        name="release",
+        roles=frozenset({"dev"}),
+        examples=[
+            "deploy production RFID-12 RFID-15",
+            "merge code xử lý conflict lên prod",
+            "tạo card release",
+        ],
+        tool="eggs_release",
+        required=["stories"],
+    ),
+    Intent(
         name="block",
         roles=frozenset({"any"}),
         examples=["báo block", "RFID-10 bị block do đối tác", "tạm dừng vì thiếu api"],
