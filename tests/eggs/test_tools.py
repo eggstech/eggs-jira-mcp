@@ -341,10 +341,7 @@ class TestEggsToolBehavior:
             user="eggsbot",
             role_members={"RFID": {"Developers": ["dev1"]}},
         )
-        user_gateway = FakeGateway(
-            user="dev1",
-            issues={},
-        )
+        user_gateway = FakeGateway(user="dev1", issues={}, browsable=["RFID"])
 
         mock_agenda = [
             AgendaItem(
@@ -962,6 +959,7 @@ class TestEggsToolBehavior:
             assert "Không tìm thấy workstream nào" not in text
             assert "RFID-EPIC" in text
 
+        clear_identity_cache()  # the second bot gateway has different members
         server = FastMCP("test_jira")
         register_eggs_tools(server, force=True)
 
@@ -2157,3 +2155,329 @@ class TestNextMatchedIntents:
         data = json.loads(res.content[0].text)
 
         assert data["matched_intents"] == []
+
+
+# --------------------------------------------------------------------------
+# Task 5: read tools served from the shared snapshot store
+# --------------------------------------------------------------------------
+
+
+def _dev_task(key: str, assignee: str = "dev1", summary: str = "T") -> dict:
+    return {
+        "key": key,
+        "fields": {
+            "project": {"key": key.rsplit("-", 1)[0]},
+            "issuetype": {"name": "Dev Task", "subtask": True},
+            "summary": f"{summary} {key}",
+            "status": {"name": "Dev In Progress"},
+            "assignee": {"name": assignee, "displayName": assignee},
+        },
+    }
+
+
+class _FakeStore:
+    """Stand-in for SnapshotStore holding a snapshot built from a gateway."""
+
+    def __init__(self, snap: Any, as_of: datetime, window_start: date | None = None):
+        self._snap = snap
+        self._as_of = as_of
+        self._window = window_start or date(2026, 11, 1)
+        self.refreshed: list[list[str]] = []
+        self.refresh_error: Exception | None = None
+
+    def snapshot(self) -> Any:
+        return self._snap
+
+    def as_of(self) -> datetime:
+        return self._as_of
+
+    def worklog_window_start(self) -> date:
+        return self._window
+
+    def refresh_keys(self, keys: Any) -> None:
+        self.refreshed.append(list(keys))
+        if self.refresh_error:
+            raise self.refresh_error
+
+
+def _store_cfg(cfg: EggsConfig) -> EggsConfig:
+    """Config whose issue types are lists, as the snapshot builder expects."""
+    return dataclasses.replace(
+        cfg,
+        issue_types={k: [v] for k, v in cfg.issue_types.items()},
+    )
+
+
+def _store_from(gw: FakeGateway, cfg: EggsConfig) -> _FakeStore:
+    from mcp_atlassian.eggs.report import build_snapshot
+
+    cfg = _store_cfg(cfg)
+    now = datetime.now(TZ)
+    today = now.date()
+    snap = build_snapshot(
+        gw,
+        cfg,
+        today,
+        WorkCalendar(cfg.holidays),
+        datetime(today.year, today.month, today.day, tzinfo=TZ),
+    )
+    return _FakeStore(snap, now)
+
+
+_ALL_ROLES = {
+    p: {"Business Analysts": ["dev1"], "Testers": ["dev1"], "Developers": ["dev1"]}
+    for p in ("RFID", "CP")
+}
+
+
+async def _call_tool(
+    cfg: EggsConfig,
+    name: str,
+    args: dict,
+    *,
+    user: FakeGateway,
+    store: Any,
+    bot: FakeGateway | None = None,
+    agenda: list | None = None,
+) -> Any:
+    cfg = _store_cfg(cfg)
+    server = FastMCP("test_jira")
+    register_eggs_tools(server, force=True)
+    bot = bot or FakeGateway(user="eggsbot", role_members=_ALL_ROLES)
+    patches = [
+        patch("mcp_atlassian.eggs.tools.load_config", return_value=cfg),
+        patch(
+            "mcp_atlassian.eggs.tools.get_user_gateway", AsyncMock(return_value=user)
+        ),
+        patch("mcp_atlassian.eggs.tools.get_roles_reader", return_value=bot),
+        patch("mcp_atlassian.eggs.tools.get_snapshot_store", return_value=store),
+    ]
+    if agenda is not None:
+        patches.append(
+            patch("mcp_atlassian.eggs.tools.build_agenda", return_value=agenda)
+        )
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        res = await server.call_tool(name, args)
+    return res.content[0].text
+
+
+def _items(n: int) -> list[AgendaItem]:
+    return [
+        AgendaItem(
+            priority=7,
+            key=f"RFID-{i}",
+            project="RFID",
+            title=f"T{i}",
+            say=f"S{i}",
+            actions=[],
+        )
+        for i in range(1, n + 1)
+    ]
+
+
+class TestReadToolsFromStore:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "members",
+        [
+            {"Developers": ["dev1"]},
+            {"Testers": ["dev1"]},
+            {"Business Analysts": ["dev1"]},
+        ],
+    )
+    async def test_eggs_next_store_path_matches_old_path_for_roles(
+        self, cfg: EggsConfig, monkeypatch: pytest.MonkeyPatch, members: dict
+    ):
+        issues = {
+            "RFID-10": _dev_task("RFID-10"),
+            "RFID-11": _dev_task("RFID-11", assignee="other"),
+        }
+        bot = FakeGateway(user="eggsbot", role_members={"RFID": members})
+        user = FakeGateway(user="dev1", issues=issues)
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+
+        via_store = json.loads(
+            await _call_tool(cfg, "eggs_next", {}, user=user, store=store, bot=bot)
+        )
+        clear_identity_cache()
+        monkeypatch.setenv("EGGS_SNAPSHOT_CACHE", "off")
+        via_old = json.loads(
+            await _call_tool(cfg, "eggs_next", {}, user=user, store=None, bot=bot)
+        )
+        assert via_old["agenda"]  # not vacuous
+        assert via_store["agenda"] == via_old["agenda"]
+        assert via_store["agenda_total"] == via_old["agenda_total"]
+
+    @pytest.mark.asyncio
+    async def test_eggs_next_with_key_trims_agenda(self, cfg: EggsConfig):
+        user = FakeGateway(user="dev1", browsable=["RFID", "CP"])
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        data = json.loads(
+            await _call_tool(
+                cfg,
+                "eggs_next",
+                {"text": "xong RFID-7"},
+                user=user,
+                store=store,
+                agenda=_items(12),
+            )
+        )
+        keys = [it["key"] for it in data["agenda"]]
+        assert len(keys) == 4
+        assert keys[0] == "RFID-7"
+        assert data["agenda_total"] == 12
+        assert store.refreshed == [["RFID-7"]]
+
+    @pytest.mark.asyncio
+    async def test_eggs_next_bare_keeps_limit(self, cfg: EggsConfig):
+        user = FakeGateway(user="dev1", browsable=["RFID", "CP"])
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        data = json.loads(
+            await _call_tool(
+                cfg, "eggs_next", {}, user=user, store=store, agenda=_items(12)
+            )
+        )
+        assert len(data["agenda"]) == 10
+        assert data["agenda_total"] == 12
+        assert store.refreshed == []
+
+    @pytest.mark.asyncio
+    async def test_eggs_next_has_as_of(self, cfg: EggsConfig):
+        user = FakeGateway(user="dev1", browsable=["RFID"])
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        data = json.loads(
+            await _call_tool(cfg, "eggs_next", {}, user=user, store=store, agenda=[])
+        )
+        assert data["as_of"] == store.as_of().isoformat()
+
+    @pytest.mark.asyncio
+    async def test_eggs_next_mentioned_key_outside_browsable_is_ignored(
+        self, cfg: EggsConfig
+    ):
+        issues = {"RFID-1": _dev_task("RFID-1"), "CP-3": _dev_task("CP-3")}
+        user = FakeGateway(user="dev1", issues=issues, browsable=["RFID"])
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+        text = await _call_tool(
+            cfg, "eggs_next", {"text": "xong CP-3 nhé"}, user=user, store=store
+        )
+        assert "CP-3" not in text
+        assert all("CP-3" not in k for k in store.refreshed)
+        assert json.loads(text)["mentioned"] == []
+
+    @pytest.mark.asyncio
+    async def test_eggs_next_tolerates_refresh_failure(self, cfg: EggsConfig):
+        user = FakeGateway(user="dev1", browsable=["RFID"])
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        store.refresh_error = RuntimeError("boom")
+        data = json.loads(
+            await _call_tool(
+                cfg,
+                "eggs_next",
+                {"text": "RFID-1"},
+                user=user,
+                store=store,
+                agenda=_items(2),
+            )
+        )
+        assert data["as_of"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "args"),
+        [
+            ("eggs_next", {}),
+            ("eggs_workstream_status", {}),
+            ("eggs_daily_report", {}),
+            ("eggs_worklog_report", {}),
+            ("eggs_pending_approvals", {}),
+        ],
+    )
+    async def test_read_tools_filter_by_browsable_projects(
+        self, cfg: EggsConfig, name: str, args: dict
+    ):
+        issues = {
+            "RFID-1": _dev_task("RFID-1"),
+            "CP-3": _dev_task("CP-3", summary="secret"),
+            "CP-EPIC": {
+                "key": "CP-EPIC",
+                "fields": {
+                    "project": {"key": "CP"},
+                    "issuetype": {"name": "Epic", "subtask": False},
+                    "status": {"name": "DEV To Do"},
+                    "summary": "secret epic",
+                },
+            },
+        }
+        user = FakeGateway(user="dev1", issues=issues, browsable=["RFID"])
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+        text = await _call_tool(cfg, name, args, user=user, store=store)
+        assert "CP-3" not in text
+        assert "CP-EPIC" not in text
+        assert "secret" not in text
+        assert store.as_of().isoformat() in text
+
+    @pytest.mark.asyncio
+    async def test_store_stale_falls_back_to_user_pat(self, cfg: EggsConfig):
+        issues = {"RFID-10": _dev_task("RFID-10")}
+        user = FakeGateway(user="dev1", issues=issues)
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        store._snap = None  # store refuses to serve
+        text = await _call_tool(cfg, "eggs_next", {}, user=user, store=store)
+        assert any(c[0] == "search" for c in user.calls)
+        data = json.loads(text)
+        assert [it["key"] for it in data["agenda"]] == ["RFID-10"]
+        datetime.fromisoformat(data["as_of"])
+
+    @pytest.mark.asyncio
+    async def test_cache_off_uses_old_path(
+        self, cfg: EggsConfig, monkeypatch: pytest.MonkeyPatch
+    ):
+        from mcp_atlassian.eggs import tools
+
+        monkeypatch.setenv("EGGS_SNAPSHOT_CACHE", "OFF")
+        assert tools.get_snapshot_store(cfg, WorkCalendar(cfg.holidays)) is None
+        issues = {"RFID-10": _dev_task("RFID-10")}
+        user = FakeGateway(user="dev1", issues=issues)
+        text = await _call_tool(cfg, "eggs_next", {}, user=user, store=None)
+        assert any(c[0] == "search" for c in user.calls)
+        assert json.loads(text)["agenda"]
+
+    @pytest.mark.asyncio
+    async def test_browsable_failure_propagates_not_unfiltered(self, cfg: EggsConfig):
+        user = FakeGateway(user="dev1")
+        user.browsable_projects = MagicMock(side_effect=RuntimeError("jira down"))  # type: ignore[method-assign]
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        with pytest.raises(Exception, match="jira down|Lỗi|lỗi"):
+            await _call_tool(cfg, "eggs_daily_report", {}, user=user, store=store)
+
+    def test_get_snapshot_store_is_lazy_singleton(
+        self, cfg: EggsConfig, monkeypatch: pytest.MonkeyPatch
+    ):
+        from mcp_atlassian.eggs import tools
+
+        monkeypatch.delenv("EGGS_SNAPSHOT_CACHE", raising=False)
+        started: list[Any] = []
+
+        class _S:
+            def __init__(self, *a: Any, **k: Any) -> None:
+                started.append(self)
+
+            def start(self) -> None: ...
+
+            def stop(self) -> None: ...
+
+            def wait_ready(self, t: float) -> bool:
+                return True
+
+        monkeypatch.setattr(tools, "SnapshotStore", _S)
+        monkeypatch.setattr(tools, "get_roles_reader", lambda c=None: object())
+        assert started == []
+        cal = WorkCalendar(cfg.holidays)
+        a = tools.get_snapshot_store(cfg, cal)
+        b = tools.get_snapshot_store(cfg, cal)
+        assert a is b
+        assert len(started) == 1

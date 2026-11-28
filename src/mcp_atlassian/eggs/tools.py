@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import threading
+from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from functools import wraps
 from typing import Annotated, Any, Literal
@@ -38,7 +39,12 @@ from mcp_atlassian.eggs.calendar import WorkCalendar
 from mcp_atlassian.eggs.config import EggsConfig, load_config
 from mcp_atlassian.eggs.gateway import JiraError, JiraGateway
 from mcp_atlassian.eggs.gateway_atlassian import AtlassianGateway, _handle_http_error
-from mcp_atlassian.eggs.identity import Identity, IdentityCache, resolve_identity
+from mcp_atlassian.eggs.identity import (
+    Identity,
+    IdentityCache,
+    browsable_projects,
+    resolve_identity,
+)
 from mcp_atlassian.eggs.kit_version import latest_version as latest_kit_version
 from mcp_atlassian.eggs.kit_version import update_info as kit_update_info
 from mcp_atlassian.eggs.links import enrich_result
@@ -53,6 +59,11 @@ from mcp_atlassian.eggs.report import (
     render_pending_approvals,
     render_report,
     render_workstream,
+)
+from mcp_atlassian.eggs.snapshot_store import (
+    COLD_START_WAIT_SECONDS,
+    SnapshotStore,
+    filter_snapshot,
 )
 from mcp_atlassian.jira import JiraConfig, JiraFetcher
 from mcp_atlassian.utils.decorators import handle_tool_errors
@@ -221,6 +232,47 @@ def get_roles_reader(cfg: EggsConfig | None = None) -> JiraGateway:
                 )
                 _roles_reader = AtlassianGateway(fetcher.jira, cfg=c)
     return _roles_reader
+
+
+_snapshot_store: SnapshotStore | None = None
+_snapshot_store_lock = threading.Lock()
+
+
+def _snapshot_cache_enabled() -> bool:
+    val = os.getenv("EGGS_SNAPSHOT_CACHE", "").strip().lower()
+    return val not in {"off", "0", "false"}
+
+
+def get_snapshot_store(cfg: EggsConfig, cal: WorkCalendar) -> SnapshotStore | None:
+    """Return the process-wide snapshot store, creating and starting it once.
+
+    Args:
+        cfg: Eggs configuration.
+        cal: Working calendar.
+
+    Returns:
+        The shared store, or ``None`` when ``EGGS_SNAPSHOT_CACHE`` disables it.
+    """
+    global _snapshot_store
+    if not _snapshot_cache_enabled():
+        return None
+    if _snapshot_store is None:
+        with _snapshot_store_lock:
+            if _snapshot_store is None:
+                store = SnapshotStore(get_roles_reader(cfg), cfg, cal)
+                store.start()
+                store.wait_ready(COLD_START_WAIT_SECONDS)
+                _snapshot_store = store
+    return _snapshot_store
+
+
+def reset_snapshot_store() -> None:
+    """Stop and forget the singleton store (tests)."""
+    global _snapshot_store
+    with _snapshot_store_lock:
+        if _snapshot_store is not None:
+            _snapshot_store.stop()
+        _snapshot_store = None
 
 
 def set_roles_reader(gateway: JiraGateway | None) -> None:
@@ -504,6 +556,67 @@ def _make_snapshot(
     return build_snapshot(gateway, cfg, today, cal, since, worklog_since=worklog_since)
 
 
+_MENTION_OTHERS = 3
+
+
+def _as_of_line(as_of: datetime) -> str:
+    return f"\n\nas_of: {as_of.isoformat()}"
+
+
+def _snapshot_for(
+    user_gw: JiraGateway,
+    username: str,
+    cfg: EggsConfig,
+    cal: WorkCalendar,
+    now: datetime,
+    *,
+    worklog_since: date | None = None,
+    refresh: Iterable[str] = (),
+) -> tuple[Snapshot, datetime]:
+    """Return the snapshot limited to what ``username`` may browse, and its time.
+
+    Serves the shared store when it holds fresh data covering ``worklog_since``;
+    otherwise rebuilds with the user's own token. Either way the result is
+    filtered by the user's browsable projects. Errors from the browsable lookup
+    propagate (never falls back to unfiltered data).
+
+    Args:
+        user_gw: Gateway authenticated with the user's token.
+        username: Resolved Jira username.
+        cfg: Eggs configuration.
+        cal: Working calendar.
+        now: Current time in the configured timezone.
+        worklog_since: Earliest worklog date the caller needs.
+        refresh: Issue keys to re-fetch into the store before reading.
+
+    Returns:
+        ``(filtered snapshot, as_of)``.
+    """
+    browsable = browsable_projects(user_gw, username, _identity_cache)
+    store = get_snapshot_store(cfg, cal)
+    if store is not None:
+        keys = [k for k in refresh if k.rsplit("-", 1)[0] in browsable]
+        if keys:
+            try:
+                store.refresh_keys(keys)
+            except Exception:  # noqa: BLE001
+                logger.warning("Could not refresh %s in store", keys, exc_info=True)
+        snap = store.snapshot()
+        as_of = store.as_of()
+        if (
+            snap is not None
+            and as_of is not None
+            and (worklog_since is None or worklog_since >= store.worklog_window_start())
+        ):
+            return filter_snapshot(snap, browsable, cfg, cal), as_of
+        logger.warning("Snapshot store unusable; rebuilding with the user's token")
+    today = now.astimezone(ZoneInfo(cfg.timezone)).date()
+    raw = _make_snapshot(
+        user_gw, cfg, cal, today=today, now=now, worklog_since=worklog_since
+    )
+    return filter_snapshot(raw, browsable, cfg, cal), now
+
+
 def _get_next_agenda_item(
     user_gateway: JiraGateway,
     identity: Identity,
@@ -717,22 +830,31 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
 
         cal = WorkCalendar(cfg.holidays)
         now = datetime.now(ZoneInfo(cfg.timezone))
-        today = now.astimezone(ZoneInfo(cfg.timezone)).date()
-
-        snapshot = await asyncio.to_thread(
-            _make_snapshot, user_gw, cfg, cal, today=today, now=now
-        )
-        agenda = await asyncio.to_thread(build_agenda, snapshot, ident, cfg, now, cal)
 
         mentioned: list[str] = []
         if text:
-            active_projects = set(cfg.projects.keys())
-            mentioned = mentioned_keys(text, active_projects)
+            browsable = await asyncio.to_thread(
+                browsable_projects, user_gw, ident.username, _identity_cache
+            )
+            mentioned = mentioned_keys(text, set(cfg.projects.keys()) & set(browsable))
+        snapshot, as_of = await asyncio.to_thread(
+            _snapshot_for,
+            user_gw,
+            ident.username,
+            cfg,
+            cal,
+            now,
+            refresh=mentioned,
+        )
+        agenda = await asyncio.to_thread(build_agenda, snapshot, ident, cfg, now, cal)
+
+        agenda_total = len(agenda)
+        if mentioned:
             mentioned_items = [it for it in agenda if it.key in mentioned]
             other_items = [it for it in agenda if it.key not in mentioned]
-            agenda = mentioned_items + other_items
-        agenda_total = len(agenda)
-        agenda = agenda[:AGENDA_LIMIT]
+            agenda = mentioned_items + other_items[:_MENTION_OTHERS]
+        else:
+            agenda = agenda[:AGENDA_LIMIT]
 
         intents = [intent_to_dict(i) for i in intents_for(ident)]
         available_intents = intents_for(ident)
@@ -773,6 +895,7 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
             "agenda": [agenda_item_to_dict(it) for it in agenda],
             "agenda_total": agenda_total,
             "agenda_url": agenda_url,
+            "as_of": as_of.isoformat(),
             "mentioned": mentioned,
             "intents": intents,
             "matched_intents": matched_intents,
@@ -798,15 +921,21 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
         """Xem bảng theo dõi tiến độ Actor của Epic hoặc dự án."""
         cfg = await asyncio.to_thread(load_config)
         user_gw = await get_user_gateway(ctx, write=False)
+        roles_gw = await asyncio.to_thread(get_roles_reader, cfg)
+        ident = await asyncio.to_thread(
+            resolve_identity, user_gw, roles_gw, cfg, _identity_cache
+        )
         cal = WorkCalendar(cfg.holidays)
         now = datetime.now(ZoneInfo(cfg.timezone))
-        today = now.astimezone(ZoneInfo(cfg.timezone)).date()
-        snapshot = await asyncio.to_thread(
-            _make_snapshot, user_gw, cfg, cal, today=today, now=now
+        snapshot, as_of = await asyncio.to_thread(
+            _snapshot_for, user_gw, ident.username, cfg, cal, now
         )
+        stamp = _as_of_line(as_of)
 
         if epic:
-            return await asyncio.to_thread(render_workstream, snapshot, epic)
+            return (
+                str(await asyncio.to_thread(render_workstream, snapshot, epic)) + stamp
+            )
 
         target_epics: list[str] = []
         for ek, iss in snapshot.issues.items():
@@ -820,14 +949,14 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
                 f"Không tìm thấy workstream nào trong dự án {project}."
                 if project
                 else "Không tìm thấy workstream nào."
-            )
+            ) + stamp
 
         rendered = await asyncio.to_thread(
             lambda: "\n\n".join(
                 render_workstream(snapshot, ek) for ek in sorted(target_epics)
             )
         )
-        return rendered
+        return rendered + stamp
 
     @server.tool(
         tags=read_tags,
@@ -843,13 +972,19 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
         """Báo cáo tổng hợp tình hình công việc trong ngày."""
         cfg = await asyncio.to_thread(load_config)
         user_gw = await get_user_gateway(ctx, write=False)
+        roles_gw = await asyncio.to_thread(get_roles_reader, cfg)
+        ident = await asyncio.to_thread(
+            resolve_identity, user_gw, roles_gw, cfg, _identity_cache
+        )
         cal = WorkCalendar(cfg.holidays)
         now = datetime.now(ZoneInfo(cfg.timezone))
-        today = now.astimezone(ZoneInfo(cfg.timezone)).date()
-        snapshot = await asyncio.to_thread(
-            _make_snapshot, user_gw, cfg, cal, today=today, now=now
+        snapshot, as_of = await asyncio.to_thread(
+            _snapshot_for, user_gw, ident.username, cfg, cal, now
         )
-        return await asyncio.to_thread(render_report, snapshot, cfg, project=project)
+        rendered = await asyncio.to_thread(
+            render_report, snapshot, cfg, project=project
+        )
+        return str(rendered) + _as_of_line(as_of)
 
     @server.tool(
         tags=read_tags,
@@ -944,13 +1079,13 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
                 ensure_ascii=False,
             )
 
-        snapshot = await asyncio.to_thread(
-            _make_snapshot,
+        snapshot, as_of = await asyncio.to_thread(
+            _snapshot_for,
             user_gw,
+            ident.username,
             cfg,
             cal,
-            today=today,
-            now=now,
+            now,
             worklog_since=eff_from,
         )
         snapshot = await asyncio.to_thread(
@@ -968,6 +1103,7 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
             date_to=d_to,
             now=now,
         )
+        report["as_of"] = as_of.isoformat()
         return json.dumps(report, ensure_ascii=False)
 
     @server.tool(
@@ -990,13 +1126,13 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
         )
         cal = WorkCalendar(cfg.holidays)
         now = datetime.now(ZoneInfo(cfg.timezone))
-        today = now.astimezone(ZoneInfo(cfg.timezone)).date()
-        snapshot = await asyncio.to_thread(
-            _make_snapshot, user_gw, cfg, cal, today=today, now=now
+        snapshot, as_of = await asyncio.to_thread(
+            _snapshot_for, user_gw, ident.username, cfg, cal, now
         )
-        return await asyncio.to_thread(
+        rendered = await asyncio.to_thread(
             render_pending_approvals, snapshot, ident.username, cfg
         )
+        return str(rendered) + _as_of_line(as_of)
 
     @server.tool(
         tags=read_tags,

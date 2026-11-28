@@ -898,3 +898,69 @@ def test_fill_worklog_issues_fetches_issues_outside_snapshot(base_cfg):
         is out
     )
     assert gw2.jql_queries == []
+
+
+@pytest.mark.asyncio
+async def test_worklog_report_older_than_window_uses_old_path(base_cfg, cal):
+    from tests.eggs.test_tools import _FakeStore
+
+    server = FastMCP("test_jira")
+    register_eggs_tools(server, force=True)
+    tz = ZoneInfo("Asia/Ho_Chi_Minh")
+    now = datetime.now(tz)
+    today = now.date()
+    window_start = cal.add_working_days(today, -10)
+    old = cal.add_working_days(today, -20)
+    # keep the requested range within 31 days
+    old_wl = Worklog(
+        issue_key="RFID-1",
+        author="henry",
+        started=datetime(old.year, old.month, old.day, 9, 0, tzinfo=tz),
+        seconds=3600,
+    )
+    issue = {
+        "RFID-1": {
+            "key": "RFID-1",
+            "fields": {
+                "summary": "Task 1",
+                "project": {"key": "RFID", "name": "RFID"},
+                "issuetype": {"name": "Dev Task"},
+                "status": {"name": "In Progress"},
+                "assignee": {"name": "henry", "displayName": "Henry"},
+            },
+        }
+    }
+    user = FakeGateway(user="henry", issues=issue, worklogs=[old_wl])
+    bot = FakeGateway(user="eggsbot")
+    empty = Snapshot(
+        issues={},
+        flags={},
+        escalations={},
+        flows={},
+        epics={},
+        not_updated=[],
+        today=today,
+        worklogs=[],
+    )
+    store = _FakeStore(empty, now, window_start=window_start)
+    with (
+        patch("mcp_atlassian.eggs.tools.load_config", return_value=base_cfg),
+        patch(
+            "mcp_atlassian.eggs.tools.get_user_gateway", AsyncMock(return_value=user)
+        ),
+        patch("mcp_atlassian.eggs.tools.get_roles_reader", return_value=bot),
+        patch("mcp_atlassian.eggs.tools.get_snapshot_store", return_value=store),
+    ):
+        res = await server.call_tool(
+            "eggs_worklog_report",
+            {
+                "project": "RFID",
+                "date_from": old.isoformat(),
+                "date_to": today.isoformat(),
+            },
+        )
+    data = json.loads(res.content[0].text)
+    wl_calls = [c for c in user.calls if c[0] == "worklogs_since"]
+    assert wl_calls and wl_calls[0][1][0].date() == old
+    assert data["ok"] is True
+    assert any(p["total_hours"] == 1.0 for p in data["people"])
