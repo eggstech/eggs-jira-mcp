@@ -19,7 +19,7 @@ from fastmcp.tools import Tool as FastMCPTool
 from mcp.types import Tool as MCPTool
 from starlette.middleware import Middleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from mcp_atlassian.confluence.config import ConfluenceConfig
@@ -1115,6 +1115,24 @@ async def _health_check_route(request: Request) -> JSONResponse:
 
 
 logger.info("Added /healthz endpoint for Kubernetes probes")
+
+
+@main_mcp.custom_route("/metrics", methods=["GET"], include_in_schema=False)
+async def _eggs_metrics_route(request: Request) -> Response:
+    from mcp_atlassian.eggs.metrics.web import metrics_page
+
+    response: Response = await metrics_page(request)
+    return response
+
+
+@main_mcp.custom_route(
+    "/metrics/user/{username:path}", methods=["GET"], include_in_schema=False
+)
+async def _eggs_metrics_user_route(request: Request) -> Response:
+    from mcp_atlassian.eggs.metrics.web import metrics_user_page
+
+    response: Response = await metrics_user_page(request)
+    return response
 
 
 @main_mcp.custom_route("/upload/{token}", methods=["POST"], include_in_schema=False)
