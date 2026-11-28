@@ -28,9 +28,26 @@ class JiraGateway(Protocol):
     """Narrow protocol defining all Jira interactions required by eggs."""
 
     def search(
-        self, jql: str, fields: list[str], *, expand_changelog: bool = False
+        self,
+        jql: str,
+        fields: list[str],
+        *,
+        expand_changelog: bool = False,
+        max_workers: int = 1,
     ) -> list[dict]:
-        """Search issues using JQL with pagination support."""
+        """Search issues using JQL with pagination support.
+
+        With ``max_workers > 1`` the pages after the first are fetched in
+        parallel; any page error raises (no partial result).
+        """
+        ...
+
+    def server_time(self) -> datetime:
+        """Return the Jira server clock as an aware datetime."""
+        ...
+
+    def browsable_projects(self) -> list[str]:
+        """Return keys of projects the current credentials can browse."""
         ...
 
     def get_issue(self, key: str) -> dict:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
@@ -50,22 +51,54 @@ class AtlassianGateway(JiraGateway):
         self._myself_cache: dict | None = None
 
     def search(
-        self, jql: str, fields: list[str], *, expand_changelog: bool = False
+        self,
+        jql: str,
+        fields: list[str],
+        *,
+        expand_changelog: bool = False,
+        max_workers: int = 1,
     ) -> list[dict]:
-        """Search issues using JQL with pagination support."""
-        issues: list[dict] = []
-        start_at = 0
-        max_results = 50
+        """Search issues using JQL with pagination support.
+
+        Args:
+            jql: JQL query.
+            fields: Fields to request.
+            expand_changelog: Include the changelog expansion.
+            max_workers: When greater than 1, pages after the first are fetched
+                concurrently; results stay in ``startAt`` order and any page
+                error raises.
+
+        Returns:
+            Raw issue dicts.
+        """
+        page_size = 50
         expand = "changelog" if expand_changelog else None
 
-        while True:
-            res = self.client.jql(
-                jql,
-                start=start_at,
-                limit=max_results,
-                fields=fields,
-                expand=expand,
+        def fetch(start: int) -> Any:
+            return self.client.jql(
+                jql, start=start, limit=page_size, fields=fields, expand=expand
             )
+
+        if max_workers > 1:
+            first = fetch(0)
+            if not isinstance(first, dict):
+                return []
+            issues: list[dict] = list(first.get("issues", []))
+            total = first.get("total", 0)
+            if not issues or len(issues) >= total:
+                return issues
+            starts = range(len(issues), total, page_size)
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                pages = list(pool.map(fetch, starts))
+            for page in pages:
+                if isinstance(page, dict):
+                    issues.extend(page.get("issues", []))
+            return issues
+
+        issues = []
+        start_at = 0
+        while True:
+            res = fetch(start_at)
             if not isinstance(res, dict):
                 break
             batch = res.get("issues", [])
@@ -76,6 +109,25 @@ class AtlassianGateway(JiraGateway):
                 break
 
         return issues
+
+    def server_time(self) -> datetime:
+        """Return the Jira server clock from ``serverInfo`` as an aware datetime."""
+        res = self.client.get("rest/api/2/serverInfo")
+        raw = res.get("serverTime") if isinstance(res, dict) else None
+        if not raw:
+            msg = "serverInfo has no serverTime"
+            raise JiraError(msg)
+        try:
+            return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%S.%f%z")  # noqa: DTZ007
+        except ValueError:
+            return datetime.fromisoformat(raw)
+
+    def browsable_projects(self) -> list[str]:
+        """Return keys of projects the current credentials can browse."""
+        res = self.client.get("rest/api/2/project")
+        if not isinstance(res, list):
+            return []
+        return [p["key"] for p in res if isinstance(p, dict) and p.get("key")]
 
     def get_issue(self, key: str) -> dict:
         """Fetch raw issue JSON by key."""

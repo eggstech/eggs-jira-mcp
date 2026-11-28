@@ -684,3 +684,52 @@ def test_field_allowed_values_uses_jira9_createmeta_endpoints(mock_client):
         "issue/createmeta?" not in p and p != "rest/api/2/issue/createmeta"
         for p, _ in calls
     )
+
+
+def _paged_client(total: int, fail_at: int | None = None) -> MagicMock:
+    client = MagicMock()
+    starts: list[int] = []
+
+    def jql(query, start=0, limit=50, fields=None, expand=None):
+        starts.append(start)
+        if fail_at is not None and start == fail_at:
+            raise RuntimeError("page failed")
+        n = max(0, min(limit, total - start))
+        return {
+            "total": total,
+            "issues": [{"key": f"P-{start + i}"} for i in range(n)],
+        }
+
+    client.jql.side_effect = jql
+    client.starts = starts
+    return client
+
+
+def test_search_parallel_fetches_all_pages_in_order():
+    client = _paged_client(130)
+    issues = AtlassianGateway(client).search("project = P", ["summary"], max_workers=6)
+    assert [i["key"] for i in issues] == [f"P-{n}" for n in range(130)]
+    assert set(client.starts) == {0, 50, 100}
+
+
+def test_search_parallel_raises_when_a_page_fails():
+    client = _paged_client(130, fail_at=50)
+    with pytest.raises(RuntimeError):
+        AtlassianGateway(client).search("project = P", ["summary"], max_workers=6)
+
+
+def test_server_time_parses_server_info(mock_client):
+    from datetime import timedelta
+
+    mock_client.get.return_value = {"serverTime": "2026-11-28T09:15:02.123+0700"}
+    got = AtlassianGateway(mock_client).server_time()
+    mock_client.get.assert_called_once_with("rest/api/2/serverInfo")
+    assert got == datetime(
+        2026, 11, 28, 9, 15, 2, 123000, tzinfo=timezone(timedelta(hours=7))
+    )
+
+
+def test_browsable_projects_returns_keys(mock_client):
+    mock_client.get.return_value = [{"key": "RIV"}, {"key": "CP"}]
+    assert AtlassianGateway(mock_client).browsable_projects() == ["RIV", "CP"]
+    mock_client.get.assert_called_once_with("rest/api/2/project")

@@ -187,3 +187,19 @@ def test_fake_gateway_pagination_and_jql_recording():
         "project = P ORDER BY id",
         "project = P FINAL",
     ]
+
+
+def test_fake_server_time_and_browsable_defaults():
+    fake = FakeGateway(
+        issues={
+            "RIV-1": {"key": "RIV-1", "fields": {}},
+            "CP-2": {"key": "CP-2", "fields": {}},
+        }
+    )
+    assert fake.server_time().tzinfo is not None
+    assert sorted(fake.browsable_projects()) == ["CP", "RIV"]
+    fixed = datetime(2026, 11, 28, tzinfo=timezone.utc)
+    fake2 = FakeGateway(server_now=fixed, browsable=["X"])
+    assert fake2.server_time() == fixed
+    assert fake2.browsable_projects() == ["X"]
+    assert fake2.search("q", [], max_workers=6) == []

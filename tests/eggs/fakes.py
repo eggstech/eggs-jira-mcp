@@ -36,7 +36,11 @@ class FakeGateway(JiraGateway):
         default_transitions: list[str] | None = None,
         errors_on_search: dict[str, JiraError] | None = None,
         errors_on_get_property: dict[tuple[str, str], JiraError] | None = None,
+        server_now: datetime | None = None,
+        browsable: list[str] | None = None,
     ) -> None:
+        self.server_now = server_now
+        self.browsable = list(browsable) if browsable is not None else None
         self.issues = dict(issues or {})
         self.worklogs = list(worklogs or [])
         self.transitions = dict(transitions or {})
@@ -69,6 +73,16 @@ class FakeGateway(JiraGateway):
     def _record(self, name: str, *args: Any, **kwargs: Any) -> None:
         self.calls.append((name, args, kwargs))
 
+    def server_time(self) -> datetime:
+        """Return the configured server time (default: now, UTC)."""
+        return self.server_now or datetime.now(timezone.utc)
+
+    def browsable_projects(self) -> list[str]:
+        """Return configured browsable keys (default: projects in issues)."""
+        if self.browsable is not None:
+            return list(self.browsable)
+        return sorted({k.rsplit("-", 1)[0] for k in self.issues})
+
     def search(
         self,
         jql: str,
@@ -79,6 +93,7 @@ class FakeGateway(JiraGateway):
         *,
         startAt: int | None = None,  # noqa: N803
         maxResults: int | None = None,  # noqa: N803
+        max_workers: int = 1,
     ) -> list[dict]:
         """Search in-memory issues.
 
