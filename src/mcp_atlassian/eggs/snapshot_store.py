@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 from .calendar import WorkCalendar
 from .config import EggsConfig
+from .escalation import escalate
 from .forecast import epic_metrics
 from .gateway import JiraGateway
 from .health import people_not_updated
@@ -143,6 +144,26 @@ def filter_snapshot(
     ]
     flows = {k: v for k, v in snap.flows.items() if k in issues}
     escalations = {k: v for k, v in snap.escalations.items() if k in issues}
+    # An owner may have been taken from a hidden epic/parent's assignee:
+    # recompute those escalations without the hidden issues.
+    for key in list(escalations):
+        iss = issues[key]
+        if (iss.parent_key and iss.parent_key not in issues) or (
+            iss.epic_key and iss.epic_key not in issues
+        ):
+            esc = escalate(
+                iss,
+                snap.flags.get(key, frozenset()),
+                story=issues.get(iss.parent_key) if iss.parent_key else None,
+                epic=issues.get(iss.epic_key) if iss.epic_key else None,
+                today=snap.today,
+                cal=cal,
+                cfg=cfg,
+            )
+            if esc is None:
+                del escalations[key]
+            else:
+                escalations[key] = esc
     epics = {k: v for k, v in snap.epics.items() if k in issues}
     # A kept epic may aggregate children of a dropped project: recompute those
     # from kept children only (same call as ``derive_snapshot``).

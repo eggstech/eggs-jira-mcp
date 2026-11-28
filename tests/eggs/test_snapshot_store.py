@@ -526,7 +526,10 @@ def test_filter_snapshot_drops_other_projects_everywhere(cfg, cal):
     for field in (out.flags, out.escalations, out.flows, out.epics):
         assert set(field) == {"RIV-1", "RIV-2"}
     assert {w.issue_key for w in out.worklogs} == {"RIV-1", "RIV-2"}
-    assert "CP" not in repr(out)
+    assert all(k.startswith("RIV-") for k in out.issues)
+    assert all(i.project == "RIV" for i in out.issues.values())
+    assert "cpguy" not in out.not_updated
+    assert all(not w.issue_key.startswith("CP-") for w in out.worklogs)
     assert out.today == snap.today
     # shared snapshot untouched
     assert (dict(snap.issues), dict(snap.flags), list(snap.worklogs)) == before
@@ -569,7 +572,6 @@ def test_filter_snapshot_recomputes_cross_project_epic(cfg, cal):
         story("RIV-1", "RIV", "ann", "RIV-10"),
         story("CP-1", "CP", "cpguy", "RIV-10"),
     ]
-    gw = FakeGateway(issues={r["key"]: r for r in raws}, server_now=NOW)
     from mcp_atlassian.eggs.mapping import issue_from_json
 
     issues = {r["key"]: issue_from_json(r, cfg) for r in raws}
@@ -583,4 +585,44 @@ def test_filter_snapshot_recomputes_cross_project_epic(cfg, cal):
     assert out.epics["RIV-10"] == only.epics["RIV-10"]
     assert all(a.actor != "C1 - CPActor" for a in out.epics["RIV-10"].actors)
     assert full.epics["RIV-10"] is not out.epics["RIV-10"]
-    del gw
+
+
+def test_filter_snapshot_recomputes_escalation_with_hidden_epic(cfg, cal):
+    from mcp_atlassian.eggs.escalation import escalate
+    from mcp_atlassian.eggs.mapping import issue_from_json
+
+    epic = raw("CP-10", project="CP")
+    epic["fields"]["issuetype"] = {"name": "Epic", "subtask": False}
+    epic["fields"]["assignee"] = {"name": "cp.owner"}
+    child = raw("RIV-1", project="RIV", epic="CP-10")
+    child["fields"]["status"] = {
+        "name": "Dev In Progress",
+        "statusCategory": {"key": "indeterminate"},
+    }
+    issues = {r["key"]: issue_from_json(r, cfg) for r in (epic, child)}
+    flags = frozenset({"STALE"})
+    esc = escalate(
+        issues["RIV-1"],
+        flags,
+        story=None,
+        epic=issues["CP-10"],
+        today=TODAY,
+        cal=cal,
+        cfg=cfg,
+    )
+    assert esc is not None and esc.owner == "cp.owner"  # leaks before filtering
+    snap = _filter_fixture(cfg)
+    snap = dataclasses.replace(
+        snap,
+        issues=issues,
+        flags={"RIV-1": flags},
+        escalations={"RIV-1": esc},
+        flows={},
+        epics={},
+        worklogs=[],
+    )
+    out = ss.filter_snapshot(snap, frozenset({"RIV"}), cfg, cal)
+    got = out.escalations["RIV-1"]
+    assert got.owner != "cp.owner"
+    assert got.owner is None or "cp.owner" not in got.owner
+    assert snap.escalations["RIV-1"].owner == "cp.owner"  # input untouched
