@@ -49,6 +49,15 @@ class IdentityCache:
     ) -> None:
         self._project_roles[project] = (members, self.clock())
 
+    def cached_project_role_members(self) -> list[dict[str, list[str]]]:
+        """Return the unexpired role-name -> usernames maps of every project."""
+        now = self.clock()
+        return [
+            members
+            for members, ts in list(self._project_roles.values())
+            if now - ts < self.ttl_seconds
+        ]
+
     def get_browsable(self, username: str) -> frozenset[str] | None:
         """Return the cached browsable projects of ``username`` or ``None``."""
         key = username.strip().lower()

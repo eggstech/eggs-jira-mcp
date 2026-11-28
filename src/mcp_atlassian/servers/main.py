@@ -234,6 +234,21 @@ async def main_lifespan(app: FastMCP[MainAppContext]) -> AsyncIterator[dict[str,
     logger.info(f"Enabled tools filter: {enabled_tools or 'All tools enabled'}")
     logger.info(f"Enabled toolsets filter: {sorted(enabled_toolsets)}")
 
+    from mcp_atlassian.eggs.metrics.store import (
+        get_recorder,
+        metrics_enabled,
+        reset_recorder,
+    )
+
+    metrics_recorder = None
+    if metrics_enabled():
+        try:
+            metrics_recorder = get_recorder()
+            if metrics_recorder is not None:
+                metrics_recorder.start()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Eggs metrics recorder not started: {e}")
+
     try:
         yield {"app_lifespan_context": app_context}
     except Exception as e:
@@ -241,6 +256,11 @@ async def main_lifespan(app: FastMCP[MainAppContext]) -> AsyncIterator[dict[str,
         raise
     finally:
         logger.info("Main Atlassian MCP server lifespan shutting down...")
+        if metrics_recorder is not None:
+            try:
+                reset_recorder()  # stops the writer and clears the singleton
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"Eggs metrics recorder stop failed: {e}")
         # Perform any necessary cleanup here
         try:
             # Close any open connections if needed
@@ -1051,6 +1071,12 @@ main_mcp = AtlassianMCP(
 )
 main_mcp.mount(jira_mcp, namespace="jira")
 main_mcp.mount(confluence_mcp, namespace="confluence")
+
+from mcp_atlassian.eggs.metrics.middleware import MetricsMiddleware  # noqa: E402
+from mcp_atlassian.eggs.metrics.store import metrics_enabled  # noqa: E402
+
+if metrics_enabled():
+    main_mcp.add_middleware(MetricsMiddleware())
 
 
 @main_mcp.custom_route("/healthz", methods=["GET"], include_in_schema=False)
