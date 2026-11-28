@@ -1,0 +1,426 @@
+from __future__ import annotations
+
+import dataclasses
+import threading
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from mcp_atlassian.eggs import snapshot_store as ss
+from mcp_atlassian.eggs.calendar import WorkCalendar
+from mcp_atlassian.eggs.config import EggsConfig, ProjectConfig
+from mcp_atlassian.eggs.gateway import JiraError
+from mcp_atlassian.eggs.model import Worklog
+from mcp_atlassian.eggs.report import build_snapshot
+from mcp_atlassian.eggs.snapshot_store import SnapshotStore, config_fingerprint
+from tests.eggs.fakes import FakeGateway
+
+TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+TODAY = date(2026, 11, 18)
+NOW = datetime(2026, 11, 18, 10, 0, tzinfo=TZ)
+
+
+@pytest.fixture
+def cfg() -> EggsConfig:
+    return EggsConfig(
+        lead_user="lead",
+        jira_url="https://jira.example.test",
+        fields={"epic_link": "customfield_epic_link"},
+        statuses={
+            "todo": "DEV To Do",
+            "in_progress": "Dev In Progress",
+            "done": "Done",
+        },
+        issue_types={"epic": ["Epic"], "story": ["Story"], "dev_task": ["Dev Task"]},
+        projects={"HMKPOS": ProjectConfig(key="HMKPOS", default_lead_ba="lead")},
+    )
+
+
+@pytest.fixture
+def cal() -> WorkCalendar:
+    return WorkCalendar(holidays=frozenset())
+
+
+def raw(
+    key: str,
+    *,
+    status: str = "DEV To Do",
+    category: str = "indeterminate",
+    resolved: datetime | None = None,
+    parent: str | None = None,
+    epic: str | None = None,
+    summary: str = "S",
+    project: str = "HMKPOS",
+) -> dict:
+    fields: dict = {
+        "summary": summary,
+        "project": {"key": project},
+        "issuetype": {
+            "name": "Dev Task" if parent else "Story",
+            "subtask": bool(parent),
+        },
+        "status": {"name": status, "statusCategory": {"key": category}},
+    }
+    if resolved is not None:
+        fields["resolutiondate"] = resolved.isoformat()
+    if parent:
+        fields["parent"] = {
+            "key": parent,
+            "fields": {"issuetype": {"name": "Story", "subtask": False}},
+        }
+    if epic:
+        fields["customfield_epic_link"] = epic
+    return {"key": key, "fields": fields}
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def make(cfg, cal, gw, clock=None, today=None):
+    clock = clock or Clock()
+    today_box = [today or TODAY]
+    store = SnapshotStore(gw, cfg, cal, clock=clock, today_fn=lambda: today_box[0])
+    return store, clock, today_box
+
+
+def only_keys(jql: str, issue: dict) -> bool:
+    """Search filter: `key in (...)` queries match only those keys."""
+    if jql.startswith("key in ("):
+        wanted = {k.strip() for k in jql[len("key in (") : -1].split(",")}
+        return issue["key"] in wanted
+    return True
+
+
+def test_full_load_derives_snapshot_equal_to_build_snapshot(cfg, cal):
+    issues = {
+        "HMKPOS-100": raw("HMKPOS-100", epic="HMKPOS-10"),
+        "HMKPOS-101": raw("HMKPOS-101", parent="HMKPOS-100"),
+    }
+    wl = [
+        Worklog(
+            issue_key="HMKPOS-101",
+            author="dev.a",
+            started=datetime(2026, 11, 17, 9, 0, tzinfo=TZ),
+            seconds=3600,
+        )
+    ]
+    gw = FakeGateway(issues=issues, worklogs=wl, server_now=NOW)
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    snap = store.snapshot()
+    assert snap is not None
+    expected = build_snapshot(gw, cfg, TODAY, cal, datetime(2026, 11, 18, tzinfo=TZ))
+    for name in (
+        "issues",
+        "flags",
+        "escalations",
+        "flows",
+        "epics",
+        "not_updated",
+        "today",
+        "worklogs",
+    ):
+        assert getattr(snap, name) == getattr(expected, name), name
+    assert snap.issues["HMKPOS-101"].epic_key == "HMKPOS-10"
+    assert store.wait_ready(0)
+    assert store.as_of() is not None
+    assert store.worklog_window_start() == cal.add_working_days(TODAY, -10)
+
+
+def test_incremental_merges_updated_issue(cfg, cal):
+    gw = FakeGateway(
+        issues={"HMKPOS-1": raw("HMKPOS-1"), "HMKPOS-2": raw("HMKPOS-2")},
+        server_now=NOW,
+        search_filter=lambda jql, i: "updated >=" not in jql or i["key"] == "HMKPOS-1",
+    )
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    assert store.snapshot().issues["HMKPOS-1"].status == "todo"
+    gw.issues["HMKPOS-1"] = raw("HMKPOS-1", status="Dev In Progress")
+    gw.issues["HMKPOS-2"] = raw("HMKPOS-2", status="Dev In Progress")  # not "updated"
+    store.refresh_incremental()
+    snap = store.snapshot()
+    assert snap.issues["HMKPOS-1"].status == "in_progress"
+    assert snap.issues["HMKPOS-2"].status == "todo"
+
+
+def test_incremental_evicts_done_issue_resolved_over_7_days_ago(cfg, cal):
+    gw = FakeGateway(
+        issues={f"HMKPOS-{i}": raw(f"HMKPOS-{i}") for i in (1, 2, 3, 4)},
+        server_now=NOW,
+        search_filter=lambda jql, i: "updated >=" not in jql or True,
+    )
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    old = NOW - timedelta(days=8)
+    gw.issues["HMKPOS-1"] = raw(
+        "HMKPOS-1", status="Done", category="done", resolved=old
+    )
+    gw.issues["HMKPOS-2"] = raw(
+        "HMKPOS-2", status="Done", category="done", resolved=NOW - timedelta(days=3)
+    )
+    gw.issues["HMKPOS-3"] = raw("HMKPOS-3", status="Done", category="done")  # no date
+    store.refresh_incremental()
+    issues = store.snapshot().issues
+    assert "HMKPOS-1" not in issues
+    assert "HMKPOS-2" in issues
+    assert "HMKPOS-3" in issues
+    assert "HMKPOS-4" in issues
+
+
+def test_incremental_uses_server_time_minus_two_minutes(cfg, cal):
+    t0 = datetime(2026, 11, 18, 10, 0, 30, tzinfo=TZ)
+    t1 = datetime(2026, 11, 18, 10, 1, 30, tzinfo=TZ)
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=t0)
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    gw.server_now = t1
+    store.refresh_incremental()
+    jql = gw.jql_queries[-1]
+    # window starts at the previous good cycle (t0) minus the overlap
+    assert jql == ('project in (HMKPOS) AND updated >= "2026/11/18 09:58"')
+    gw.server_now = t1 + timedelta(minutes=5)
+    store.refresh_incremental()
+    assert gw.jql_queries[-1].endswith('updated >= "2026/11/18 09:59"')
+
+
+def test_refresh_keys_updates_only_those_keys(cfg, cal):
+    gw = FakeGateway(
+        issues={"HMKPOS-1": raw("HMKPOS-1"), "HMKPOS-2": raw("HMKPOS-2")},
+        server_now=NOW,
+        search_filter=only_keys,
+    )
+    store, clock, _ = make(cfg, cal, gw)
+    store.full_load()
+    gw.issues["HMKPOS-1"] = raw("HMKPOS-1", status="Dev In Progress")
+    gw.issues["HMKPOS-2"] = raw("HMKPOS-2", status="Dev In Progress")
+    as_of = store.as_of()
+    clock.t += 100
+    store.refresh_keys(["HMKPOS-1", "bad key); drop", ""])
+    assert "key in (HMKPOS-1)" == gw.jql_queries[-1]
+    issues = store.snapshot().issues
+    assert issues["HMKPOS-1"].status == "in_progress"
+    assert issues["HMKPOS-2"].status == "todo"
+    assert store.as_of() == as_of  # keyed refresh does not advance freshness
+
+
+def test_snapshot_none_before_load_and_after_stale(cfg, cal):
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, clock, _ = make(cfg, cal, gw)
+    assert store.snapshot() is None
+    store.full_load()
+    assert store.snapshot() is not None
+    gw.errors_on_search = {"updated >=": JiraError("boom", status_code=500)}
+    clock.t += 601
+    store.refresh_incremental()  # fails, swallowed
+    assert store.snapshot() is None
+
+
+def test_failed_full_load_keeps_previous_data(cfg, cal):
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    before = store.snapshot()
+    gw.errors_on_search = {"project in": JiraError("down", status_code=503)}
+    store.full_load()  # must not raise
+    assert store.snapshot() is before
+
+
+def test_failed_first_full_load_not_ready(cfg, cal):
+    gw = FakeGateway(server_now=NOW, errors_on_search={"project in": JiraError("down")})
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    assert store.snapshot() is None
+    assert not store.wait_ready(0)
+
+
+def test_zero_change_refresh_counts_as_success(cfg, cal):
+    gw = FakeGateway(
+        issues={"HMKPOS-1": raw("HMKPOS-1")},
+        server_now=NOW,
+        search_filter=lambda jql, i: "updated >=" not in jql,
+    )
+    store, clock, _ = make(cfg, cal, gw)
+    store.full_load()
+    clock.t += 500
+    store.refresh_incremental()  # nothing changed
+    clock.t += 500  # 1000 s after load, 500 s after last success
+    assert store.snapshot() is not None
+
+
+def test_day_change_never_serves_yesterdays_derivation(cfg, cal):
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, _, today = make(cfg, cal, gw)
+    store.full_load()
+    assert store.snapshot().today == TODAY
+    today[0] = TODAY + timedelta(days=1)
+    assert store.snapshot().today == TODAY + timedelta(days=1)
+
+
+def test_day_change_with_failing_derive_returns_none(cfg, cal, monkeypatch):
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, _, today = make(cfg, cal, gw)
+    store.full_load()
+    today[0] = TODAY + timedelta(days=1)
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(ss, "derive_snapshot", boom)
+    assert store.snapshot() is None
+
+
+def test_config_change_rederives_and_fingerprint_stable(cfg):
+    assert config_fingerprint(cfg) == config_fingerprint(dataclasses.replace(cfg))
+    changed = dataclasses.replace(cfg, holidays=frozenset({date(2026, 12, 1)}))
+    assert config_fingerprint(changed) != config_fingerprint(cfg)
+    a = dataclasses.replace(cfg, lead_users=frozenset({"a", "b", "c"}))
+    b = dataclasses.replace(cfg, lead_users=frozenset({"c", "b", "a"}))
+    assert config_fingerprint(a) == config_fingerprint(b)
+
+
+def test_subtask_epic_reinherited_when_parent_epic_changes(cfg, cal):
+    gw = FakeGateway(
+        issues={
+            "HMKPOS-100": raw("HMKPOS-100", epic="HMKPOS-10"),
+            "HMKPOS-101": raw("HMKPOS-101", parent="HMKPOS-100"),
+        },
+        server_now=NOW,
+        search_filter=lambda jql, i: (
+            "updated >=" not in jql or i["key"] == "HMKPOS-100"
+        ),
+    )
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    assert store.snapshot().issues["HMKPOS-101"].epic_key == "HMKPOS-10"
+    gw.issues["HMKPOS-100"] = raw("HMKPOS-100", epic="HMKPOS-20")
+    store.refresh_incremental()
+    assert store.snapshot().issues["HMKPOS-101"].epic_key == "HMKPOS-20"
+
+
+def test_incremental_before_any_load_does_full_load(cfg, cal):
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, _, _ = make(cfg, cal, gw)
+    store.refresh_incremental()
+    assert store.snapshot() is not None
+
+
+def test_refresh_keys_during_full_load_survives_swap(cfg, cal):
+    release = threading.Event()
+    started = threading.Event()
+
+    class SlowGateway(FakeGateway):
+        def search(self, jql, fields, *a, **k):
+            result = super().search(jql, fields, *a, **k)  # snapshot taken now
+            if jql.startswith("project in") and "updated" not in jql:
+                started.set()
+                release.wait(5)
+            return result
+
+    gw = SlowGateway(
+        issues={"HMKPOS-1": raw("HMKPOS-1")},
+        server_now=NOW,
+        search_filter=only_keys,
+    )
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()  # initial data (release set below to unblock)
+    release.set()
+    release.clear()
+    started.clear()
+    t = threading.Thread(target=store.full_load)
+    t.start()
+    assert started.wait(5)
+    gw.issues["HMKPOS-1"] = raw("HMKPOS-1", status="Dev In Progress")
+    store.refresh_keys(["HMKPOS-1"])  # writer during full load
+    release.set()
+    t.join(5)
+    assert store.snapshot().issues["HMKPOS-1"].status == "in_progress"
+
+
+def test_concurrent_refresh_keys_and_incremental(cfg, cal):
+    keys = [f"HMKPOS-{i}" for i in range(1, 11)]
+    gw = FakeGateway(
+        issues={k: raw(k) for k in keys}, server_now=NOW, search_filter=only_keys
+    )
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def reader() -> None:
+        try:
+            while not stop.is_set():
+                snap = store.snapshot()
+                assert snap is not None
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    def writer(i: int, key: str) -> None:
+        try:
+            gw.issues[key] = raw(key, summary=f"new-{i}")
+            store.refresh_keys([key])
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    def incremental() -> None:
+        try:
+            for _ in range(5):
+                store.refresh_incremental()
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    readers = [threading.Thread(target=reader) for _ in range(3)]
+    writers = [threading.Thread(target=writer, args=(i, k)) for i, k in enumerate(keys)]
+    inc = threading.Thread(target=incremental)
+    for t in readers:
+        t.start()
+    inc.start()
+    for t in writers:
+        t.start()
+    for t in writers:
+        t.join(10)
+    inc.join(10)
+    stop.set()
+    for t in readers:
+        t.join(10)
+    assert not errors
+    issues = store.snapshot().issues
+    for i, k in enumerate(keys):
+        assert issues[k].summary == f"new-{i}"
+
+
+def test_background_thread_loads_and_stops(cfg, cal, monkeypatch):
+    monkeypatch.setattr(ss, "INCREMENTAL_SECONDS", 0.01)
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, _, _ = make(cfg, cal, gw)
+    store.start()
+    store.start()  # idempotent
+    assert store.wait_ready(5)
+    store.stop()
+    store._thread.join(5)
+    assert not store._thread.is_alive()
+
+
+def test_tick_runs_full_when_due_else_incremental(cfg, cal, monkeypatch):
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, clock, today = make(cfg, cal, gw)
+    calls: list[str] = []
+    monkeypatch.setattr(store, "full_load", lambda: calls.append("full"))
+    monkeypatch.setattr(store, "refresh_incremental", lambda: calls.append("inc"))
+    store._tick()  # nothing loaded
+    SnapshotStore.full_load(store)
+    monkeypatch.setattr(store, "full_load", lambda: calls.append("full"))
+    store._tick()
+    clock.t += ss.FULL_RELOAD_SECONDS
+    store._tick()
+    SnapshotStore.full_load(store)
+    today[0] += timedelta(days=1)
+    store._tick()
+    assert calls == ["full", "inc", "full", "full"]
+    _ = timezone  # silence unused import in some linters
