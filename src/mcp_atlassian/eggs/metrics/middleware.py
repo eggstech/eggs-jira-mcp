@@ -322,10 +322,11 @@ class MetricsMiddleware(Middleware):
         error_text: str | None,
         started: float,
         chars: int,
+        ts: Any = None,
     ) -> dict[str, Any]:
         args = args or {}
         return {
-            "ts": utcnow(),
+            "ts": ts if ts is not None else utcnow(),
             "client": client,
             "tool": name,
             "issue_key": extract_issue_key(args),
@@ -368,6 +369,7 @@ class MetricsMiddleware(Middleware):
     # -- hooks -----------------------------------------------------------
     async def on_call_tool(self, context: MiddlewareContext, call_next: Any) -> Any:
         started = time.perf_counter()
+        started_ts = utcnow()
         name = context.message.name
         args = getattr(context.message, "arguments", None)
         try:
@@ -385,6 +387,7 @@ class MetricsMiddleware(Middleware):
                     error_text_for(outcome, cause, None),
                     started,
                     0,
+                    started_ts,
                 )
                 self._finish(base, token, context.fastmcp_context)
             except Exception:  # noqa: BLE001
@@ -402,6 +405,7 @@ class MetricsMiddleware(Middleware):
                 error_text_for(outcome, None, text),
                 started,
                 len(text),
+                started_ts,
             )
             self._finish(base, token, context.fastmcp_context)
         except Exception:  # noqa: BLE001

@@ -258,3 +258,25 @@ def test_role_for_prefers_lead(monkeypatch, tmp_path):
     finally:
         eggs_tools.clear_identity_cache()
         mw.reset_config_cache()
+
+
+@pytest.mark.asyncio
+async def test_ts_is_call_start_time_not_finish():
+    from datetime import timedelta
+
+    rec = FakeRecorder()
+    app, m = build(rec)
+
+    @app.tool
+    async def slow_tool() -> str:
+        await asyncio.sleep(0.4)
+        return "hello"
+
+    before = mw.utcnow()
+    async with Client(app) as c:
+        await c.call_tool("slow_tool", {})
+    after = mw.utcnow()
+    await drain(m)
+    (row,) = rec.rows
+    assert row.ts >= before
+    assert row.ts <= after - timedelta(seconds=0.3)
