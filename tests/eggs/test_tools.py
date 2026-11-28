@@ -2199,6 +2199,18 @@ class _FakeStore:
             raise self.refresh_error
 
 
+def _epic(key: str, project: str, summary: str) -> dict:
+    return {
+        "key": key,
+        "fields": {
+            "project": {"key": project},
+            "issuetype": {"name": "Epic", "subtask": False},
+            "status": {"name": "DEV To Do"},
+            "summary": summary,
+        },
+    }
+
+
 def _store_cfg(cfg: EggsConfig) -> EggsConfig:
     """Config whose issue types are lists, as the snapshot builder expects."""
     return dataclasses.replace(
@@ -2521,21 +2533,38 @@ class TestReportsIndependentOfBotToken:
         text = res.content[0].text
         assert "bot down" not in text
         assert "as_of:" in text
-        assert ("RFID-EPIC" in text) or name == "eggs_daily_report"
+        assert (
+            "RFID-EPIC" if name == "eggs_workstream_status" else "1 workstream"
+        ) in text
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "name", ["eggs_next", "eggs_workstream_status", "eggs_daily_report"]
     )
-    async def test_fallback_path_filters_by_browsable(self, cfg: EggsConfig, name: str):
+    @pytest.mark.parametrize("browse_cp", [False, True])
+    async def test_fallback_path_filters_by_browsable(
+        self, cfg: EggsConfig, name: str, *, browse_cp: bool
+    ):
         issues = {
             "RFID-1": _dev_task("RFID-1"),
+            "RFID-EPIC": _epic("RFID-EPIC", "RFID", "rfid epic"),
             "CP-3": _dev_task("CP-3", summary="secret"),
+            "CP-EPIC": _epic("CP-EPIC", "CP", "secret epic"),
         }
-        user = FakeGateway(user="dev1", issues=issues, browsable=["RFID"])
+        browsable = ["RFID", "CP"] if browse_cp else ["RFID"]
+        user = FakeGateway(user="dev1", issues=issues, browsable=browsable)
         store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
         store._snap = None  # unusable -> user-PAT fallback
         text = await _call_tool(cfg, name, {}, user=user, store=store)
         assert any(c[0] == "search" for c in user.calls)
-        assert "CP-3" not in text
-        assert "secret" not in text
+        # What each tool renders for CP when nothing is filtered (control).
+        marker = {
+            "eggs_next": "CP-3",
+            "eggs_workstream_status": "CP-EPIC",
+            "eggs_daily_report": "2 workstream",
+        }[name]
+        assert (marker in text) is browse_cp
+        if not browse_cp:
+            assert "CP-3" not in text
+            assert "CP-EPIC" not in text
+            assert "secret" not in text
