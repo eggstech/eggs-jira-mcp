@@ -215,3 +215,32 @@ def test_account_script_prints_only_line(monkeypatch, capsys):
     answers = iter(["longenough1", "different11"])
     assert mod.main(["pm"]) == 1
     assert mod.main(["bad:name"]) == 2
+
+
+def test_unknown_username_costs_same_pbkdf2_iterations(tmp_path, monkeypatch):
+    users = tmp_path / "users"
+    users.write_text(f"pm:{hash_password(PW, iterations=4321)}\n")
+    seen: list[int] = []
+    real = auth_mod.hashlib.pbkdf2_hmac
+
+    def spy(name, password, salt, iterations, dklen=None):
+        seen.append(iterations)
+        return real(name, password, salt, iterations, dklen)
+
+    monkeypatch.setattr(auth_mod.hashlib, "pbkdf2_hmac", spy)
+    ba = BasicAuth(str(users))
+    assert ba.check(_basic("pm", "wrong")["Authorization"]) is None
+    assert ba.check(_basic("ghost", "wrong")["Authorization"]) is None
+    assert seen == [4321, 4321]
+
+
+def test_unknown_username_defaults_to_default_iterations(tmp_path, monkeypatch):
+    seen: list[int] = []
+    monkeypatch.setattr(
+        auth_mod.hashlib,
+        "pbkdf2_hmac",
+        lambda n, p, s, i, d=None: seen.append(i) or b"\0" * 32,
+    )
+    ba = BasicAuth(str(tmp_path / "absent"))
+    assert ba.check(_basic("ghost", "x")["Authorization"]) is None
+    assert seen == [auth_mod.DEFAULT_ITERATIONS]

@@ -21,9 +21,13 @@ DEFAULT_ITERATIONS = 600_000
 MAX_FAILURES = 5
 LOCKOUT_SECONDS = 15 * 60
 DEFAULT_USERS_PATH = "/config/metrics-users"
-_DUMMY = f"{ALGO}$1000$AAAAAAAAAAAAAAAAAAAAAA==$" + base64.b64encode(b"\0" * 32).decode(
-    "ascii"
-)
+_DUMMY_SALT = base64.b64encode(b"\0" * 16).decode("ascii")
+_DUMMY_HASH = base64.b64encode(b"\0" * 32).decode("ascii")
+
+
+def _dummy_hash(iterations: int) -> str:
+    """A never-matching encoded hash costing the same PBKDF2 work as a real one."""
+    return f"{ALGO}${iterations}${_DUMMY_SALT}${_DUMMY_HASH}"
 
 
 def hash_password(password: str, *, iterations: int = DEFAULT_ITERATIONS) -> str:
@@ -81,10 +85,20 @@ class BasicAuth:
         self._clock = clock
         self._lock = threading.Lock()
         self._users: dict[str, str] = {}
+        self._dummy = _dummy_hash(DEFAULT_ITERATIONS)
         self._mtime: float | None = None
         self._warned = False
         self._failures: dict[str, int] = {}
         self._locked_until: dict[str, float] = {}
+
+    def _set_users(self, users: dict[str, str], mtime: float | None) -> None:
+        self._users, self._mtime = users, mtime
+        iterations = []
+        for encoded in users.values():
+            parts = encoded.split("$")
+            if len(parts) == 4 and parts[1].isdigit() and int(parts[1]) > 0:
+                iterations.append(int(parts[1]))
+        self._dummy = _dummy_hash(max(iterations, default=DEFAULT_ITERATIONS))
 
     def _reload(self) -> None:
         try:
@@ -97,7 +111,7 @@ class BasicAuth:
                     exc,
                 )
                 self._warned = True
-            self._users, self._mtime = {}, None
+            self._set_users({}, None)
             return
         if mtime == self._mtime:
             return
@@ -108,7 +122,7 @@ class BasicAuth:
             if not self._warned:
                 logger.warning("eggs metrics: cannot read %s: %s", self._path, exc)
                 self._warned = True
-            self._users, self._mtime = {}, None
+            self._set_users({}, None)
             return
         for line in text.splitlines():
             line = line.strip()
@@ -117,7 +131,7 @@ class BasicAuth:
             name, sep, encoded = line.partition(":")
             if sep and name:
                 users[name] = encoded
-        self._users, self._mtime = users, mtime
+        self._set_users(users, mtime)
 
     def is_locked(self, authorization_header: str | None) -> bool:
         creds = parse_basic(authorization_header)
@@ -146,7 +160,7 @@ class BasicAuth:
             known = username in self._users
             if known and self._locked(username):
                 return None
-            encoded = self._users.get(username, _DUMMY)
+            encoded = self._users.get(username, self._dummy)
         ok = verify_password(password, encoded) and known
         with self._lock:
             if ok:
