@@ -33,26 +33,34 @@ class Snapshot:
     worklogs: Sequence[Worklog] = ()
 
 
-def build_snapshot(
-    gateway: JiraGateway,
-    cfg: EggsConfig,
-    today: date,
-    cal: WorkCalendar,
-    since: datetime,
-    worklog_since: date | None = None,
-) -> Snapshot:
-    """Fetch issues and worklogs, run all domain engines, and produce Snapshot."""
-    # Active projects (non-frozen)
+def snapshot_jql(cfg: EggsConfig) -> str:
+    """Return the JQL selecting the snapshot window (open or recently resolved).
+
+    Args:
+        cfg: Eggs configuration; frozen projects are excluded.
+
+    Returns:
+        JQL string.
+    """
     active_projects = [k for k, p in cfg.projects.items() if not p.frozen]
     if active_projects:
         proj_list = ", ".join(sorted(active_projects))
-        jql = (
+        return (
             f"project in ({proj_list}) AND (statusCategory != Done OR resolved >= -7d)"
         )
-    else:
-        jql = "statusCategory != Done OR resolved >= -7d"
+    return "statusCategory != Done OR resolved >= -7d"
 
-    fields = list(
+
+def snapshot_fields(cfg: EggsConfig) -> list[str]:
+    """Return the Jira fields needed to build a snapshot.
+
+    Args:
+        cfg: Eggs configuration providing custom field ids.
+
+    Returns:
+        De-duplicated list of field names.
+    """
+    return list(
         dict.fromkeys(
             [
                 "summary",
@@ -68,16 +76,27 @@ def build_snapshot(
                 "parent",
                 "components",
                 "resolution",
+                "resolutiondate",
                 "subtasks",
             ]
             + [f for f in cfg.fields.values() if f]
         )
     )
 
-    raw_issues = gateway.search(jql, fields=fields, expand_changelog=True)
+
+def issues_from_search(raw: list[dict], cfg: EggsConfig) -> dict[str, Issue]:
+    """Map raw search results to issues, filling sub-task epic_key from parent.
+
+    Args:
+        raw: Raw Jira issue JSON objects.
+        cfg: Eggs configuration.
+
+    Returns:
+        Issues keyed by issue key.
+    """
     issues: dict[str, Issue] = {}
-    for raw in raw_issues:
-        iss = issue_from_json(raw, cfg)
+    for item in raw:
+        iss = issue_from_json(item, cfg)
         issues[iss.key] = iss
 
     # Fill sub-task epic_key from parent
@@ -86,6 +105,22 @@ def build_snapshot(
             parent = issues[iss.parent_key]
             if parent.epic_key:
                 issues[key] = replace(iss, epic_key=parent.epic_key)
+    return issues
+
+
+def build_snapshot(
+    gateway: JiraGateway,
+    cfg: EggsConfig,
+    today: date,
+    cal: WorkCalendar,
+    since: datetime,
+    worklog_since: date | None = None,
+) -> Snapshot:
+    """Fetch issues and worklogs, run all domain engines, and produce Snapshot."""
+    raw_issues = gateway.search(
+        snapshot_jql(cfg), fields=snapshot_fields(cfg), expand_changelog=True
+    )
+    issues = issues_from_search(raw_issues, cfg)
 
     # Worklogs for the last 10 working days or custom window covering date_from
     if worklog_since is not None:
@@ -101,7 +136,30 @@ def build_snapshot(
         tzinfo=ZoneInfo(cfg.timezone),
     )
     worklogs = gateway.worklogs_since(since_wl)
+    return derive_snapshot(issues, worklogs, cfg, today, cal, since)
 
+
+def derive_snapshot(
+    issues: dict[str, Issue],
+    worklogs: Sequence[Worklog],
+    cfg: EggsConfig,
+    today: date,
+    cal: WorkCalendar,
+    since: datetime,
+) -> Snapshot:
+    """Run all domain engines over already-fetched data (pure, no I/O).
+
+    Args:
+        issues: Issues keyed by key (see `issues_from_search`).
+        worklogs: Worklogs covering the health window.
+        cfg: Eggs configuration.
+        today: Reference date.
+        cal: Working calendar.
+        since: Start of the interruption-detection window.
+
+    Returns:
+        The derived Snapshot.
+    """
     # Health flags & interruptions
     interruptions = detect_interruptions(
         list(issues.values()), since=since, today=today, cal=cal, cfg=cfg
@@ -109,7 +167,7 @@ def build_snapshot(
     stories = {k: iss for k, iss in issues.items() if iss.type == "story"}
     flags = compute_flags(
         list(issues.values()),
-        worklogs=worklogs,
+        worklogs=list(worklogs),
         stories=stories,
         today=today,
         cal=cal,
@@ -172,7 +230,7 @@ def build_snapshot(
     not_updated = [
         u
         for u in people_not_updated(
-            list(issues.values()), worklogs=worklogs, today=today, cal=cal
+            list(issues.values()), worklogs=list(worklogs), today=today, cal=cal
         )
         if u != cfg.bot_user
     ]

@@ -7,14 +7,18 @@ import pytest
 from mcp_atlassian.eggs.calendar import WorkCalendar
 from mcp_atlassian.eggs.config import EggsConfig, ProjectConfig, Thresholds
 from mcp_atlassian.eggs.forecast import ActorRow, EpicMetrics
-from mcp_atlassian.eggs.model import Issue
+from mcp_atlassian.eggs.model import Issue, Worklog
 from mcp_atlassian.eggs.report import (
     Snapshot,
     build_snapshot,
+    derive_snapshot,
+    issues_from_search,
     render_my_day,
     render_pending_approvals,
     render_report,
     render_workstream,
+    snapshot_fields,
+    snapshot_jql,
 )
 from tests.eggs.fakes import FakeGateway
 
@@ -1067,3 +1071,83 @@ def test_render_report_quiet_day_has_header_and_all_clear_line():
     assert text.startswith("📋 Báo cáo 11/11/2026 · EGGSBOX")
     assert "Không có leo thang" in text
     assert render_report(snap, cfg).startswith("📋 Báo cáo 11/11/2026 · Tất cả dự án")
+
+
+def test_derive_snapshot_matches_build_snapshot(cfg, cal):
+    raw_epic = {
+        "key": "HMKPOS-10",
+        "fields": {
+            "summary": "Q4 POS Revamp",
+            "project": {"key": "HMKPOS"},
+            "issuetype": {"name": "Epic", "subtask": False},
+            "status": {"name": "Dev In Progress"},
+            "duedate": "2026-11-30",
+        },
+    }
+    raw_story = {
+        "key": "HMKPOS-100",
+        "fields": {
+            "summary": "Customer Login Flow",
+            "project": {"key": "HMKPOS"},
+            "issuetype": {"name": "Story", "subtask": False},
+            "status": {"name": "DEV To Do"},
+            "customfield_epic_link": "HMKPOS-10",
+            "components": [{"name": "CH - CỬA HÀNG"}],
+            "duedate": "2026-11-25",
+        },
+    }
+    raw_sub = {
+        "key": "HMKPOS-101",
+        "fields": {
+            "summary": "Implement Login API",
+            "project": {"key": "HMKPOS"},
+            "issuetype": {"name": "Dev Task", "subtask": True},
+            "status": {"name": "DEV To Do"},
+            "parent": {
+                "key": "HMKPOS-100",
+                "fields": {"issuetype": {"name": "Story", "subtask": False}},
+            },
+        },
+    }
+    worklogs = [
+        Worklog(
+            issue_key="HMKPOS-101",
+            author="cuong.huynh",
+            started=datetime(2026, 11, 17, 9, 0, tzinfo=TZ),
+            seconds=3600,
+        )
+    ]
+    gw = FakeGateway(
+        issues={"HMKPOS-10": raw_epic, "HMKPOS-100": raw_story, "HMKPOS-101": raw_sub},
+        worklogs=worklogs,
+        search_filter=lambda jql, item: True,
+    )
+    since = datetime(2026, 11, 18, 0, 0, tzinfo=TZ)
+    built = build_snapshot(gw, cfg, TODAY, cal, since)
+
+    raw = gw.search(snapshot_jql(cfg), snapshot_fields(cfg), expand_changelog=True)
+    issues = issues_from_search(raw, cfg)
+    since_wl = datetime(*cal.add_working_days(TODAY, -10).timetuple()[:3], tzinfo=TZ)
+    derived = derive_snapshot(
+        issues, gw.worklogs_since(since_wl), cfg, TODAY, cal, since
+    )
+
+    assert built.issues["HMKPOS-101"].epic_key == "HMKPOS-10"
+    assert built.worklogs
+    for name in (
+        "issues",
+        "flags",
+        "escalations",
+        "flows",
+        "epics",
+        "not_updated",
+        "today",
+        "worklogs",
+    ):
+        assert getattr(built, name) == getattr(derived, name), name
+
+
+def test_snapshot_fields_include_resolutiondate(cfg):
+    fields = snapshot_fields(cfg)
+    assert "resolutiondate" in fields
+    assert len(fields) == len(set(fields))
