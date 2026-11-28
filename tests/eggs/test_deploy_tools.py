@@ -80,12 +80,11 @@ class TestDeployToolFiltering:
         # 2. Exposed tool list contains every safe write
         assert DEPLOY_RAW_SAFE_WRITE_TOOLS.issubset(exposed_names)
 
-        # 3. Allowed write set is exactly these eight safe write tools plus eggs tools
+        # 3. Allowed write set is exactly these seven safe write tools plus eggs tools
         raw_writes_exposed = raw_jira_exposed - DEPLOY_RAW_READ_TOOLS
         assert raw_writes_exposed == DEPLOY_RAW_SAFE_WRITE_TOOLS
-        assert len(DEPLOY_RAW_SAFE_WRITE_TOOLS) == 8
+        assert len(DEPLOY_RAW_SAFE_WRITE_TOOLS) == 7
         assert DEPLOY_RAW_SAFE_WRITE_TOOLS == {
-            "jira_add_comment",
             "jira_edit_comment",
             "jira_add_watcher",
             "jira_remove_watcher",
@@ -95,12 +94,8 @@ class TestDeployToolFiltering:
             "jira_link_to_epic",
         }
 
-        # 4. Contains required read tools: jira_get_user_profile, jira_get_project_components, jira_download_attachments
-        assert {
-            "jira_get_user_profile",
-            "jira_get_project_components",
-            "jira_download_attachments",
-        }.issubset(exposed_names)
+        # 4. Contains required read tools
+        assert {"jira_search", "jira_download_attachments"}.issubset(exposed_names)
 
         # 5. Contains no cloud_only tool
         tools_by_name = {t.name: t for t in exposed_tools}
@@ -133,9 +128,8 @@ class TestDeployToolFiltering:
         }
         assert not (exposed_names & forbidden_raw_writes)
 
-    def test_deploy_raw_safe_write_tools_has_exact_eight_tools(self):
+    def test_deploy_raw_safe_write_tools_has_exact_seven_tools(self):
         expected = {
-            "jira_add_comment",
             "jira_edit_comment",
             "jira_add_watcher",
             "jira_remove_watcher",
@@ -145,6 +139,51 @@ class TestDeployToolFiltering:
             "jira_link_to_epic",
         }
         assert DEPLOY_RAW_SAFE_WRITE_TOOLS == expected
+
+    def test_deploy_raw_read_tools_is_exact_whitelist(self):
+        assert DEPLOY_RAW_READ_TOOLS == frozenset(
+            {
+                "jira_get_issue",
+                "jira_search",
+                "jira_search_assignable_users",
+                "jira_get_issue_watchers",
+                "jira_get_link_types",
+                "jira_download_attachments",
+                "jira_get_issue_images",
+            }
+        )
+
+    @pytest.mark.asyncio
+    async def test_registered_raw_tools_are_only_whitelist(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        register_eggs_tools(jira_mcp, force=True)
+        monkeypatch.setenv("EGGS_ENABLED", "true")
+        monkeypatch.setenv("JIRA_URL", "https://jira.eggstech.io.vn")
+        monkeypatch.setenv("JIRA_PERSONAL_TOKEN", "placeholder")
+        monkeypatch.setenv("ALLOW_GLOBAL_CRED_FALLBACK", "false")
+        monkeypatch.setenv("MCP_ALLOWED_URL_DOMAINS", "jira.eggstech.io.vn")
+        monkeypatch.setenv("TOOLSETS", ",".join(DEPLOY_TOOLSETS))
+        monkeypatch.setenv("ENABLED_TOOLS", ",".join(DEPLOY_ENABLED_TOOLS))
+
+        app_context = MainAppContext(
+            full_jira_config=JiraConfig.from_env(),
+            enabled_tools=get_enabled_tools(),
+            enabled_toolsets=get_enabled_toolsets(),
+        )
+        request_context = MagicMock()
+        request_context.request = None
+        request_context.lifespan_context = {"app_lifespan_context": app_context}
+
+        with patch.object(main_mcp, "_mcp_server") as mcp_server:
+            mcp_server.request_context = request_context
+            exposed_names = {t.name for t in await main_mcp._list_tools_mcp()}
+
+        eggs = {f"jira_{n}" for n in ALL_EGGS_TOOL_NAMES}
+        assert exposed_names - eggs == (
+            DEPLOY_RAW_READ_TOOLS | DEPLOY_RAW_SAFE_WRITE_TOOLS
+        )
+        assert len(exposed_names) == 52
 
     @pytest.mark.asyncio
     async def test_raw_jira_write_tool_is_not_authorized(

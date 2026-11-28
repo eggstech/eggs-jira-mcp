@@ -127,9 +127,20 @@ ALL_EGGS_TOOL_NAMES = READ_EGGS_TOOL_NAMES | WRITE_EGGS_TOOL_NAMES
 
 AGENDA_LIMIT = 10
 
-DEPLOY_RAW_SAFE_WRITE_TOOLS = frozenset(
+DEPLOY_RAW_READ_TOOLS: frozenset[str] = frozenset(
     {
-        "jira_add_comment",
+        "jira_get_issue",
+        "jira_search",
+        "jira_search_assignable_users",
+        "jira_get_issue_watchers",
+        "jira_get_link_types",
+        "jira_download_attachments",
+        "jira_get_issue_images",
+    }
+)
+
+DEPLOY_RAW_SAFE_WRITE_TOOLS: frozenset[str] = frozenset(
+    {
         "jira_edit_comment",
         "jira_add_watcher",
         "jira_remove_watcher",
@@ -141,45 +152,34 @@ DEPLOY_RAW_SAFE_WRITE_TOOLS = frozenset(
 )
 
 
-def _compute_deploy_raw_read_tools_and_toolsets() -> tuple[
-    frozenset[str], tuple[str, ...]
-]:
+def _compute_deploy_toolsets() -> tuple[str, ...]:
+    """Return ``eggs`` plus the toolset tags of whitelisted raw tools, sorted."""
     from mcp_atlassian.servers.jira import jira_mcp
 
     lp = getattr(jira_mcp, "_local_provider", None)
-    read_tools: set[str] = set()
+    allowed = DEPLOY_RAW_READ_TOOLS | DEPLOY_RAW_SAFE_WRITE_TOOLS
     toolsets: set[str] = {"eggs"}
 
     if lp and hasattr(lp, "_components"):
         for k, v in lp._components.items():
             if not k.startswith("tool:"):
                 continue
-            tags = getattr(v, "tags", set()) or set()
             name = v.name if v.name.startswith("jira_") else f"jira_{v.name}"
-            if "read" in tags and "cloud_only" not in tags:
-                read_tools.add(name)
-            if name in read_tools or name in DEPLOY_RAW_SAFE_WRITE_TOOLS:
-                for tag in tags:
-                    if tag.startswith("toolset:"):
-                        toolsets.add(tag.removeprefix("toolset:"))
+            if name not in allowed:
+                continue
+            for tag in getattr(v, "tags", set()) or set():
+                if tag.startswith("toolset:"):
+                    toolsets.add(tag.removeprefix("toolset:"))
 
-    return frozenset(read_tools), tuple(sorted(toolsets))
+    return tuple(sorted(toolsets))
 
 
 def __getattr__(name: str) -> Any:
-    if name in (
-        "DEPLOY_RAW_READ_TOOLS",
-        "DEPLOY_TOOLSETS",
-        "DEPLOY_ENABLED_TOOLS",
-        "READ_ONLY_RAW_JIRA_TOOLS",
-    ):
-        raw_read, toolsets = _compute_deploy_raw_read_tools_and_toolsets()
-        globals()["DEPLOY_RAW_READ_TOOLS"] = raw_read
-        globals()["DEPLOY_TOOLSETS"] = toolsets
-        globals()["READ_ONLY_RAW_JIRA_TOOLS"] = raw_read
+    if name in ("DEPLOY_TOOLSETS", "DEPLOY_ENABLED_TOOLS"):
+        globals()["DEPLOY_TOOLSETS"] = _compute_deploy_toolsets()
         globals()["DEPLOY_ENABLED_TOOLS"] = tuple(
             sorted(
-                raw_read
+                DEPLOY_RAW_READ_TOOLS
                 | DEPLOY_RAW_SAFE_WRITE_TOOLS
                 | {f"jira_{n}" for n in ALL_EGGS_TOOL_NAMES}
                 | ALL_EGGS_TOOL_NAMES
