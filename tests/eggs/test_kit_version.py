@@ -27,8 +27,13 @@ def test_update_info(current: str | None, latest: str | None, outdated: bool):  
     assert (info is not None) is outdated
     if info:
         assert info["latest"] == latest
-        assert "get.sh" in info["commands"]["macos_linux"]
-        assert "get.ps1" in info["commands"]["windows"]
+        assert info["current"] == current
+
+
+def test_update_info_has_no_commands():
+    result = kv.update_info("2026.11.12.1", "2026.11.12.2")
+    assert result is not None
+    assert set(result) == {"current", "latest"}
 
 
 def test_latest_is_cached_including_failures(monkeypatch: pytest.MonkeyPatch):

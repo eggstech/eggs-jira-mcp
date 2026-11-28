@@ -3,7 +3,7 @@
 The kit's SKILL.md carries a line ``Kit version: 2026.11.12.1``. The agent
 passes its own value to ``eggs_next(kit=...)``; the server reads the latest
 SKILL.md from GitHub (cached) and, when the agent's copy is older, returns
-``kit_update`` with the one-line update commands.
+``kit_update`` with the two versions (the skill holds the update command).
 """
 
 from __future__ import annotations
@@ -74,8 +74,12 @@ def clear_cache() -> None:
         _cache["value"] = None
 
 
-def update_info(current: str | None, latest: str | None) -> dict[str, Any] | None:
-    """``kit_update`` payload when ``current`` is older than ``latest``."""
+def update_info(current: str | None, latest: str | None) -> dict[str, str] | None:
+    """``kit_update`` payload when ``current`` is older than ``latest``.
+
+    Carries versions only; the skill holds the update command, so the server
+    never sends shell commands an agent could run unnoticed.
+    """
     newest = parse_version(latest)
     if newest is None:
         return None
@@ -87,8 +91,4 @@ def update_info(current: str | None, latest: str | None) -> dict[str, Any] | Non
     return {
         "current": current,
         "latest": latest,
-        "commands": {
-            "macos_linux": f"curl -fsSL {GET_BASE}/get.sh | sh -s -- --update",
-            "windows": f"$env:EGGS_KIT_UPDATE='1'; irm {GET_BASE}/get.ps1 | iex",
-        },
     }
