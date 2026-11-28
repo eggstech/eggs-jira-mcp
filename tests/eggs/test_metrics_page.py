@@ -244,3 +244,39 @@ def test_unknown_username_defaults_to_default_iterations(tmp_path, monkeypatch):
     ba = BasicAuth(str(tmp_path / "absent"))
     assert ba.check(_basic("ghost", "x")["Authorization"]) is None
     assert seen == [auth_mod.DEFAULT_ITERATIONS]
+
+
+def test_busy_password_verification_returns_429_without_hashing(env, monkeypatch):
+    import threading
+
+    from mcp_atlassian.eggs.metrics import web
+
+    sem = threading.BoundedSemaphore(1)
+    assert sem.acquire(blocking=False)
+    monkeypatch.setattr(web, "_VERIFY_SLOTS", sem)
+    calls: list[int] = []
+    monkeypatch.setattr(
+        auth_mod, "verify_password", lambda *a, **k: calls.append(1) or False
+    )
+    r = _get(env)
+    assert r.status_code == 429
+    assert r.headers["retry-after"]
+    assert calls == []
+    sem.release()
+    monkeypatch.setattr(auth_mod, "verify_password", verify_password)
+    assert _get(env).status_code == 200
+
+
+def test_verify_runs_on_dedicated_executor(env, monkeypatch):
+    import threading
+
+    names: list[str] = []
+    real = auth_mod.verify_password
+
+    def spy(*a, **k):
+        names.append(threading.current_thread().name)
+        return real(*a, **k)
+
+    monkeypatch.setattr(auth_mod, "verify_password", spy)
+    assert _get(env).status_code == 200
+    assert names and all(n.startswith("metrics-auth") for n in names)

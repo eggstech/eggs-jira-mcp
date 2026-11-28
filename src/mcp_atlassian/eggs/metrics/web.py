@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from starlette.requests import Request
@@ -17,6 +19,15 @@ from .store import MetricsRecorder, get_recorder, metrics_enabled, utcnow
 
 logger = logging.getLogger("mcp-atlassian.eggs.metrics")
 
+# Password hashing is CPU heavy and reachable without credentials, so it runs on
+# its own tiny pool (never the default executor the tools use) and is refused
+# immediately when both workers are busy.
+_VERIFY_WORKERS = 2
+_VERIFY_POOL = ThreadPoolExecutor(
+    max_workers=_VERIFY_WORKERS, thread_name_prefix="metrics-auth"
+)
+_VERIFY_SLOTS = threading.BoundedSemaphore(_VERIFY_WORKERS)
+
 _HEADERS = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex"}
 
 
@@ -28,15 +39,22 @@ def _build(rec: MetricsRecorder, days: int) -> DashboardData:
     conn = rec.connect_readonly()
     try:
         now = utcnow()
+        # SQL-side aggregates first, so their buffers are gone before the
+        # (bounded) row set is loaded.
+        overview = aggregate.overview(conn, now, days, dropped=rec.dropped)
+        errors = aggregate.errors(conn, now, days)
+        latency = aggregate.latency(conn, now, days)
+        dead = aggregate.dead_tools(conn, now)
         rows = aggregate.load_range(conn, now, days)
         return DashboardData(
-            overview=aggregate.overview(conn, now, days, dropped=rec.dropped),
+            overview=overview,
             funnel=aggregate.funnel(conn, now, days, rows=rows),
-            errors=aggregate.errors(conn, now, days),
-            latency=aggregate.latency(conn, now, days),
-            dead=aggregate.dead_tools(conn, now),
+            errors=errors,
+            latency=latency,
+            dead=dead,
             people=aggregate.people(conn, now, days, rows=rows),
             tools=aggregate.tools_table(conn, now, days, rows=rows),
+            truncated=rows.truncated,
         )
     finally:
         conn.close()
@@ -56,13 +74,26 @@ async def _guard(request: Request) -> tuple[str | None, Response | None]:
         return None, PlainTextResponse("Not Found", status_code=404)
     auth = get_basic_auth()
     header = request.headers.get("authorization")
-    if await asyncio.to_thread(auth.is_locked, header):
+    if auth.is_locked(header):
         return None, PlainTextResponse(
             "Quá nhiều lần sai. Thử lại sau 15 phút.",
             status_code=429,
             headers={**_HEADERS, "Retry-After": "900"},
         )
-    viewer = await asyncio.to_thread(auth.check, header)
+    if not _VERIFY_SLOTS.acquire(blocking=False):
+        return None, PlainTextResponse(
+            "Máy chủ đang bận. Thử lại sau vài giây.",
+            status_code=429,
+            headers={**_HEADERS, "Retry-After": "5"},
+        )
+    loop = asyncio.get_running_loop()
+    try:
+        fut = loop.run_in_executor(_VERIFY_POOL, auth.check, header)
+    except BaseException:
+        _VERIFY_SLOTS.release()
+        raise
+    fut.add_done_callback(lambda _f: _VERIFY_SLOTS.release())
+    viewer = await asyncio.shield(fut)
     if viewer is None:
         return None, PlainTextResponse(
             "Cần đăng nhập.",
