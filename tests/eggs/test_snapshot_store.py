@@ -545,3 +545,42 @@ def test_filter_snapshot_recomputes_not_updated(cfg, cal):
     assert set(full.not_updated) == {"ann", "cpguy"}
     out = ss.filter_snapshot(snap, frozenset({"RIV"}), cfg, cal)
     assert out.not_updated == ["ann"]
+
+
+def test_filter_snapshot_recomputes_cross_project_epic(cfg, cal):
+    from mcp_atlassian.eggs.report import derive_snapshot
+
+    def story(key, proj, assignee, epic):
+        r = raw(key, project=proj, epic=epic)
+        r["fields"]["status"] = {
+            "name": "Dev In Progress",
+            "statusCategory": {"key": "indeterminate"},
+        }
+        r["fields"]["assignee"] = {"name": assignee}
+        r["fields"]["components"] = [
+            {"name": "C1 - CPActor" if proj == "CP" else "R1 - RIVActor"}
+        ]
+        return r
+
+    epic = raw("RIV-10", project="RIV")
+    epic["fields"]["issuetype"] = {"name": "Epic", "subtask": False}
+    raws = [
+        epic,
+        story("RIV-1", "RIV", "ann", "RIV-10"),
+        story("CP-1", "CP", "cpguy", "RIV-10"),
+    ]
+    gw = FakeGateway(issues={r["key"]: r for r in raws}, server_now=NOW)
+    from mcp_atlassian.eggs.mapping import issue_from_json
+
+    issues = {r["key"]: issue_from_json(r, cfg) for r in raws}
+    since = datetime(2026, 11, 18, tzinfo=TZ)
+    full = derive_snapshot(issues, [], cfg, TODAY, cal, since)
+    assert any(a.actor == "C1 - CPActor" for a in full.epics["RIV-10"].actors)
+    out = ss.filter_snapshot(full, frozenset({"RIV"}), cfg, cal)
+    only = derive_snapshot(
+        {k: v for k, v in issues.items() if k != "CP-1"}, [], cfg, TODAY, cal, since
+    )
+    assert out.epics["RIV-10"] == only.epics["RIV-10"]
+    assert all(a.actor != "C1 - CPActor" for a in out.epics["RIV-10"].actors)
+    assert full.epics["RIV-10"] is not out.epics["RIV-10"]
+    del gw

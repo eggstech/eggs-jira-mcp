@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 from .calendar import WorkCalendar
 from .config import EggsConfig
+from .forecast import epic_metrics
 from .gateway import JiraGateway
 from .health import people_not_updated
 from .mapping import issue_from_json, parse_jira_dt
@@ -140,12 +141,33 @@ def filter_snapshot(
         )
         if u != cfg.bot_user
     ]
+    flows = {k: v for k, v in snap.flows.items() if k in issues}
+    escalations = {k: v for k, v in snap.escalations.items() if k in issues}
+    epics = {k: v for k, v in snap.epics.items() if k in issues}
+    # A kept epic may aggregate children of a dropped project: recompute those
+    # from kept children only (same call as ``derive_snapshot``).
+    dropped_epics = {
+        i.epic_key
+        for k, i in snap.issues.items()
+        if k not in issues and i.epic_key in epics
+    }
+    for epic_key in dropped_epics:
+        children = [i for i in issues.values() if i.epic_key == epic_key]
+        epics[epic_key] = epic_metrics(
+            epic=issues[epic_key],
+            stories=[i for i in children if i.type == "story"],
+            flow=flows,
+            other_items=[i for i in children if i.type in {"adhoc", "bug"}],
+            escalations=escalations,
+            cal=cal,
+            children=children,
+        )
     return Snapshot(
         issues=issues,
         flags={k: v for k, v in snap.flags.items() if k in issues},
-        escalations={k: v for k, v in snap.escalations.items() if k in issues},
-        flows={k: v for k, v in snap.flows.items() if k in issues},
-        epics={k: v for k, v in snap.epics.items() if k in issues},
+        escalations=escalations,
+        flows=flows,
+        epics=epics,
         not_updated=not_updated,
         today=snap.today,
         worklogs=worklogs,
