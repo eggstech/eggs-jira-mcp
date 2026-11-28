@@ -449,10 +449,37 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
             _sanitize_schema_for_compatibility(mcp_tool)
             filtered_tools.append(mcp_tool)
 
+        self._publish_metrics_catalog([t.name for t in filtered_tools])
         logger.debug(
             f"_list_tools_mcp: Total tools after filtering: {len(filtered_tools)}"
         )
         return filtered_tools
+
+    def _metrics_middlewares(self) -> list[Any]:
+        from mcp_atlassian.eggs.metrics.middleware import MetricsMiddleware
+
+        return [m for m in self.middleware if isinstance(m, MetricsMiddleware)]
+
+    def _publish_metrics_catalog(self, names: list[str]) -> None:
+        """Make the metrics catalog the filtered list the client receives."""
+        for mw in self._metrics_middlewares():
+            mw.set_catalog(names)
+
+    def _record_rejected_call(
+        self, key: str, arguments: dict[str, Any], error: Exception
+    ) -> None:
+        for mw in self._metrics_middlewares():
+            try:
+                ctx: Any = None
+                try:
+                    from fastmcp.server.dependencies import get_context
+
+                    ctx = get_context()
+                except Exception:  # noqa: BLE001
+                    ctx = None
+                mw.record_rejected_call(key, arguments, error, ctx)
+            except Exception:  # noqa: BLE001
+                logger.warning("metrics rejected-call record failed", exc_info=True)
 
     async def _call_tool_mcp(self, key: str, arguments: dict[str, Any]) -> Any:
         # Enforce the same enablement filter at call time as at listing time, so a
@@ -469,7 +496,10 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
                 or not self._is_tool_authorized(key, tool_obj, ctx)
                 or not self._is_tool_supported_on_deployment(tool_obj, ctx)
             ):
-                raise NotFoundError(f"Unknown tool: {key}")
+                error = NotFoundError(f"Unknown tool: {key}")
+                # Rejected before the middleware chain, so record it here.
+                self._record_rejected_call(key, arguments, error)
+                raise error
         return await super()._call_tool_mcp(key, arguments)
 
     def http_app(
@@ -1076,7 +1106,7 @@ from mcp_atlassian.eggs.metrics.middleware import MetricsMiddleware  # noqa: E40
 from mcp_atlassian.eggs.metrics.store import metrics_enabled  # noqa: E402
 
 if metrics_enabled():
-    main_mcp.add_middleware(MetricsMiddleware())
+    main_mcp.add_middleware(MetricsMiddleware(catalog_in_list_tools=False))
 
 
 @main_mcp.custom_route("/healthz", methods=["GET"], include_in_schema=False)

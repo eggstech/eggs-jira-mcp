@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 from typing import Any
 
 from fastmcp.exceptions import ToolError
@@ -36,6 +37,8 @@ logger = logging.getLogger(__name__)
 RESOLVE_TIMEOUT = 5.0
 _ROLE_PRIORITY = ("lead", "ba", "qc", "dev")
 _CONFIG_TTL = 300.0
+MAX_PENDING = 50
+NEGATIVE_TTL = 60.0
 
 
 class UsernameCache:
@@ -49,10 +52,27 @@ class UsernameCache:
         self.ttl_seconds = ttl_seconds
         self._clock = clock
         self._entries: dict[str, tuple[str, float]] = {}
+        self._failed: dict[str, float] = {}
 
     @staticmethod
-    def _key(token: str) -> str:
+    def key(token: str) -> str:
         return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    _key = key
+
+    def set_failed(self, token: str, ttl_seconds: float = NEGATIVE_TTL) -> None:
+        """Remember a failed resolution so it is not retried for a while."""
+        self._failed[self.key(token)] = self._clock() + ttl_seconds
+
+    def is_failed(self, token: str) -> bool:
+        key = self.key(token)
+        until = self._failed.get(key)
+        if until is None:
+            return False
+        if self._clock() < until:
+            return True
+        self._failed.pop(key, None)
+        return False
 
     def get(self, token: str) -> str | None:
         key = self._key(token)
@@ -158,7 +178,13 @@ def _default_token(request: Any) -> str | None:
     return token if isinstance(token, str) and token else None
 
 
+class _NoContext(Exception):  # noqa: N818
+    """No request context to resolve with; not the token's fault."""
+
+
 async def _default_resolve_username(ctx: Any) -> str | None:
+    if ctx is None:
+        raise _NoContext
     gateway = await eggs_tools.get_user_gateway(ctx)
     me = await asyncio.to_thread(gateway.myself)
     name = me.get("name") or me.get("key")
@@ -175,6 +201,8 @@ class MetricsMiddleware(Middleware):
         username_cache: UsernameCache | None = None,
         role_getter: Callable[[str], str | None] = role_for,
         resolve_timeout: float = RESOLVE_TIMEOUT,
+        max_pending: int = MAX_PENDING,
+        catalog_in_list_tools: bool = True,
     ) -> None:
         self._resolve = resolve_username or _default_resolve_username
         self._recorder_getter = recorder_getter
@@ -183,6 +211,9 @@ class MetricsMiddleware(Middleware):
         self._role_getter = role_getter
         self._timeout = resolve_timeout
         self._tasks: set[asyncio.Task[None]] = set()
+        self._inflight: dict[str, asyncio.Task[str | None]] = {}
+        self._max_pending = max_pending
+        self._catalog_in_list_tools = catalog_in_list_tools
 
     # -- request helpers -------------------------------------------------
     @staticmethod
@@ -229,24 +260,42 @@ class MetricsMiddleware(Middleware):
                 role = None
         return CallRow(username=username, role=role, **base)
 
+    async def _shared_resolution(self, token: str, ctx: Any) -> str | None:
+        """Resolve the username once per token; concurrent callers share it."""
+        key = UsernameCache.key(token)
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(self._do_resolve(token, ctx))
+            self._inflight[key] = task
+            task.add_done_callback(partial(self._forget_inflight, key))
+        return await asyncio.shield(task)
+
+    def _forget_inflight(self, key: str, _task: object) -> None:
+        self._inflight.pop(key, None)
+
+    async def _do_resolve(self, token: str, ctx: Any) -> str | None:
+        try:
+            username = await asyncio.wait_for(self._resolve(ctx), self._timeout)
+        except _NoContext:
+            return None
+        except Exception:  # noqa: BLE001
+            username = None
+        if username:
+            self._cache.set(token, username)
+            return username
+        self._cache.set_failed(token)
+        return None
+
     async def _resolve_and_enqueue(
         self, base: dict[str, Any], token: str, ctx: Any
     ) -> None:
-        username: str | None = None
         try:
-            username = await asyncio.wait_for(self._resolve(ctx), self._timeout)
-            if username:
-                self._cache.set(token, username)
+            username = await self._shared_resolution(token, ctx)
         except Exception:  # noqa: BLE001
             username = None
         self._enqueue(self._with_user(base, username or None))
 
-    def _finish(
-        self,
-        base: dict[str, Any],
-        token: str | None,
-        context: Any,
-    ) -> None:
+    def _finish(self, base: dict[str, Any], token: str | None, ctx: Any) -> None:
         try:
             if token is None or base["outcome"] == "auth_error":
                 self._enqueue(self._with_user(base, None))
@@ -255,9 +304,10 @@ class MetricsMiddleware(Middleware):
             if cached is not None:
                 self._enqueue(self._with_user(base, cached))
                 return
-            task = asyncio.create_task(
-                self._resolve_and_enqueue(base, token, context.fastmcp_context)
-            )
+            if self._cache.is_failed(token) or len(self._tasks) >= self._max_pending:
+                self._enqueue(self._with_user(base, None))
+                return
+            task = asyncio.create_task(self._resolve_and_enqueue(base, token, ctx))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
         except Exception:  # noqa: BLE001
@@ -265,18 +315,19 @@ class MetricsMiddleware(Middleware):
 
     @staticmethod
     def _base(
-        context: Any,
+        name: str,
+        args: Any,
         client: str,
         outcome: str,
         error_text: str | None,
         started: float,
         chars: int,
     ) -> dict[str, Any]:
-        args = getattr(context.message, "arguments", None) or {}
+        args = args or {}
         return {
             "ts": utcnow(),
             "client": client,
-            "tool": context.message.name,
+            "tool": name,
             "issue_key": extract_issue_key(args),
             "dry_run": extract_dry_run(args),
             "outcome": outcome,
@@ -285,9 +336,40 @@ class MetricsMiddleware(Middleware):
             "result_chars": chars,
         }
 
+    def set_catalog(self, names: Sequence[str]) -> None:
+        try:
+            recorder = self._recorder_getter()
+            if recorder is not None:
+                recorder.set_catalog(names)
+        except Exception:  # noqa: BLE001
+            logger.warning("metrics catalog failed", exc_info=True)
+
+    def record_rejected_call(
+        self, name: str, arguments: Any, exc: Exception, ctx: Any = None
+    ) -> None:
+        """Record a call the server rejected before the middleware chain ran."""
+        try:
+            token, client = self._token_and_client(None)
+            cause = _unwrap(exc)
+            outcome = outcome_from_exception(cause)
+            base = self._base(
+                name,
+                arguments,
+                client,
+                outcome,
+                error_text_for(outcome, cause, None),
+                time.perf_counter(),
+                0,
+            )
+            self._finish(base, token, ctx)
+        except Exception:  # noqa: BLE001
+            logger.warning("metrics classify failed", exc_info=True)
+
     # -- hooks -----------------------------------------------------------
     async def on_call_tool(self, context: MiddlewareContext, call_next: Any) -> Any:
         started = time.perf_counter()
+        name = context.message.name
+        args = getattr(context.message, "arguments", None)
         try:
             result = await call_next(context)
         except Exception as exc:
@@ -296,14 +378,15 @@ class MetricsMiddleware(Middleware):
                 cause = _unwrap(exc)
                 outcome = outcome_from_exception(cause)
                 base = self._base(
-                    context,
+                    name,
+                    args,
                     client,
                     outcome,
                     error_text_for(outcome, cause, None),
                     started,
                     0,
                 )
-                self._finish(base, token, context)
+                self._finish(base, token, context.fastmcp_context)
             except Exception:  # noqa: BLE001
                 logger.warning("metrics classify failed", exc_info=True)
             raise
@@ -312,24 +395,21 @@ class MetricsMiddleware(Middleware):
             text = _result_text(result)
             outcome = outcome_from_result(text)
             base = self._base(
-                context,
+                name,
+                args,
                 client,
                 outcome,
                 error_text_for(outcome, None, text),
                 started,
                 len(text),
             )
-            self._finish(base, token, context)
+            self._finish(base, token, context.fastmcp_context)
         except Exception:  # noqa: BLE001
             logger.warning("metrics classify failed", exc_info=True)
         return result
 
     async def on_list_tools(self, context: MiddlewareContext, call_next: Any) -> Any:
         tools: Sequence[Any] = await call_next(context)
-        try:
-            recorder = self._recorder_getter()
-            if recorder is not None:
-                recorder.set_catalog([t.name for t in tools])
-        except Exception:  # noqa: BLE001
-            logger.warning("metrics catalog failed", exc_info=True)
+        if self._catalog_in_list_tools:
+            self.set_catalog([t.name for t in tools])
         return tools
