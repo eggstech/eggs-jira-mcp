@@ -9,9 +9,9 @@ from __future__ import annotations
 import bisect
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
 
 from .store import CallRow, _iso
 
@@ -148,7 +148,7 @@ def _durations(
 _EPOCH = "(julianday(ts) - 2440587.5) * 86400.0"
 
 
-# Row layout of _load(): ts, epoch seconds, username, role, client, tool,
+# Row layout of load_range(): ts, epoch seconds, username, role, client, tool,
 # issue_key, dry_run, outcome.
 _Row = tuple[
     str,
@@ -163,32 +163,26 @@ _Row = tuple[
 ]
 
 
-_load_cache: dict[str, Any] = {}
+@dataclass(frozen=True)
+class RangeRows:
+    """Rows of one range, loaded once and shared by funnel/people/tools_table."""
+
+    rows: tuple[_Row, ...]
 
 
-def _load(conn: sqlite3.Connection, now: datetime, days: int) -> list[_Row]:
-    """One scan of the range; people/tools_table/funnel all derive from it.
-
-    A single-entry cache lets one page render (funnel + people + tools_table on
-    the same connection, ``now`` and ``days``) share the scan. It is
-    invalidated whenever another connection commits (``data_version``).
-    """
+def load_range(conn: sqlite3.Connection, now: datetime, days: int) -> RangeRows:
+    """One scan of [now - days, now]; pass the result to the aggregators."""
     start, end = _range(now, days)
-    version = conn.execute("PRAGMA data_version").fetchone()[0]
-    key = (start, end, version)
-    if _load_cache.get("conn") is conn and _load_cache.get("key") == key:
-        return _load_cache["rows"]  # type: ignore[no-any-return]
-    rows: list[_Row] = conn.execute(
+    rows = conn.execute(
         f"SELECT ts, {_EPOCH}, username, role, client, tool, issue_key, "  # noqa: S608
         "dry_run, outcome FROM calls WHERE ts >= ? AND ts <= ?",
         (start, end),
     ).fetchall()
-    _load_cache.update(conn=conn, key=key, rows=rows)
-    return rows
+    return RangeRows(tuple(rows))
 
 
 def _funnel_outcomes(
-    rows: list[_Row], now: datetime
+    rows: Iterable[_Row], now: datetime
 ) -> list[tuple[str | None, str, bool]]:
     """One (username, tool, confirmed) per eligible dry run."""
     cutoff = _iso(now - FUNNEL_WINDOW)
@@ -269,22 +263,29 @@ def overview(
     )
 
 
-def funnel(conn: sqlite3.Connection, now: datetime, days: int) -> list[FunnelRow]:
+def funnel(
+    conn: sqlite3.Connection,
+    now: datetime,
+    days: int,
+    *,
+    rows: RangeRows | None = None,
+) -> list[FunnelRow]:
+    loaded = rows if rows is not None else load_range(conn, now, days)
     per_tool: dict[str, list[int]] = defaultdict(lambda: [0, 0])
-    for _user, tool, confirmed in _funnel_outcomes(_load(conn, now, days), now):
+    for _user, tool, confirmed in _funnel_outcomes(loaded.rows, now):
         per_tool[tool][0] += 1
         per_tool[tool][1] += int(confirmed)
-    rows = [
+    result = [
         FunnelRow(t, d, c, d - c, _rate(d - c, d)) for t, (d, c) in per_tool.items()
     ]
-    rows.sort(
+    result.sort(
         key=lambda r: (
             -(r.abandon_rate if r.abandon_rate is not None else -1.0),
             -r.dry_runs,
             r.tool,
         )
     )
-    return rows
+    return result
 
 
 def errors(conn: sqlite3.Connection, now: datetime, days: int) -> list[ErrorRow]:
@@ -355,8 +356,14 @@ def dead_tools(conn: sqlite3.Connection, now: datetime) -> DeadTools:
     return DeadTools(enough_data=True, started_at=started, tools=[r[0] for r in rows])
 
 
-def people(conn: sqlite3.Connection, now: datetime, days: int) -> list[PersonRow]:
-    rows = _load(conn, now, days)
+def people(
+    conn: sqlite3.Connection,
+    now: datetime,
+    days: int,
+    *,
+    rows: RangeRows | None = None,
+) -> list[PersonRow]:
+    data = (rows if rows is not None else load_range(conn, now, days)).rows
     calls: Counter[str | None] = Counter()
     errs: Counter[str | None] = Counter()
     roles: dict[str | None, str | None] = {}
@@ -364,7 +371,7 @@ def people(conn: sqlite3.Connection, now: datetime, days: int) -> list[PersonRow
     # Vietnam day = UTC date, +1 day when the UTC hour is >= 17 (UTC+7, no DST).
     vn_days: dict[str | None, set[tuple[str, bool]]] = defaultdict(set)
     groups: dict[tuple[str | None, str, str | None], list[float]] = defaultdict(list)
-    for ts, secs, user, role, client, tool, key, _dry, outcome in rows:
+    for ts, secs, user, role, client, tool, key, _dry, outcome in data:
         calls[user] += 1
         if outcome != "ok":
             errs[user] += 1
@@ -376,7 +383,7 @@ def people(conn: sqlite3.Connection, now: datetime, days: int) -> list[PersonRow
 
     dry: Counter[str | None] = Counter()
     aband: Counter[str | None] = Counter()
-    for user, _tool, confirmed in _funnel_outcomes(rows, now):
+    for user, _tool, confirmed in _funnel_outcomes(data, now):
         dry[user] += 1
         aband[user] += int(not confirmed)
 
@@ -410,12 +417,18 @@ def people(conn: sqlite3.Connection, now: datetime, days: int) -> list[PersonRow
     return out
 
 
-def tools_table(conn: sqlite3.Connection, now: datetime, days: int) -> list[ToolRow]:
-    rows = _load(conn, now, days)
+def tools_table(
+    conn: sqlite3.Connection,
+    now: datetime,
+    days: int,
+    *,
+    rows: RangeRows | None = None,
+) -> list[ToolRow]:
+    data = (rows if rows is not None else load_range(conn, now, days)).rows
     calls: Counter[str] = Counter()
     errs: Counter[str] = Counter()
     users: dict[str, set[str | None]] = defaultdict(set)
-    for _ts, _secs, user, _role, _client, tool, _key, _dry, outcome in rows:
+    for _ts, _secs, user, _role, _client, tool, _key, _dry, outcome in data:
         calls[tool] += 1
         if outcome != "ok":
             errs[tool] += 1
@@ -423,7 +436,7 @@ def tools_table(conn: sqlite3.Connection, now: datetime, days: int) -> list[Tool
     durations = _durations(conn, now, days)
     dry: Counter[str] = Counter()
     aband: Counter[str] = Counter()
-    for _user, tool, confirmed in _funnel_outcomes(rows, now):
+    for _user, tool, confirmed in _funnel_outcomes(data, now):
         dry[tool] += 1
         aband[tool] += int(not confirmed)
     out: list[ToolRow] = []

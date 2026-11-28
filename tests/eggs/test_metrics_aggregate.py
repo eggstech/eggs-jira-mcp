@@ -297,7 +297,25 @@ def test_thirty_days_of_60k_rows_under_one_second(tmp_path: Path):
     db.close()
     conn = sqlite3.connect(f"file:{tmp_path / 'p.db'}?mode=ro", uri=True)
     start = time.perf_counter()
-    aggregate.people(conn, NOW, 30)
-    aggregate.tools_table(conn, NOW, 30)
+    loaded = aggregate.load_range(conn, NOW, 30)
+    aggregate.people(conn, NOW, 30, rows=loaded)
+    aggregate.tools_table(conn, NOW, 30, rows=loaded)
     aggregate.latency(conn, NOW, 30)
     assert time.perf_counter() - start < 1.0
+
+
+def test_calls_never_see_other_dbs_or_ranges(tmp_path: Path):
+    a = Env(tmp_path / "a.db", NOW - timedelta(days=40))
+    b = Env(tmp_path / "b.db", NOW - timedelta(days=40))
+    t = NOW - timedelta(days=1)
+    ca = a.add(_row(t, username="alice"))
+    cb = b.add(_row(t, username="bob"), _row(t, username="bob"))
+    assert [p.username for p in aggregate.people(ca, NOW, 7)] == ["alice"]
+    assert [p.username for p in aggregate.people(cb, NOW, 7)] == ["bob"]
+    assert aggregate.people(cb, NOW, 7)[0].calls == 2
+    # same connection, different now: the call is outside the shifted range
+    later = NOW + timedelta(days=30)
+    assert aggregate.people(ca, later, 7) == []
+    assert aggregate.tools_table(ca, later, 7) == []
+    a.rec.stop()
+    b.rec.stop()
