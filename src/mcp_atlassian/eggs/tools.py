@@ -236,6 +236,7 @@ def get_roles_reader(cfg: EggsConfig | None = None) -> JiraGateway:
 
 _snapshot_store: SnapshotStore | None = None
 _snapshot_store_lock = threading.Lock()
+_bot_token_warned = False
 
 
 def _snapshot_cache_enabled() -> bool:
@@ -253,26 +254,40 @@ def get_snapshot_store(cfg: EggsConfig, cal: WorkCalendar) -> SnapshotStore | No
     Returns:
         The shared store, or ``None`` when ``EGGS_SNAPSHOT_CACHE`` disables it.
     """
-    global _snapshot_store
+    global _snapshot_store, _bot_token_warned
     if not _snapshot_cache_enabled():
         return None
-    if _snapshot_store is None:
+    store = _snapshot_store
+    if store is None:
         with _snapshot_store_lock:
-            if _snapshot_store is None:
-                store = SnapshotStore(get_roles_reader(cfg), cfg, cal)
+            store = _snapshot_store
+            if store is None:
+                try:
+                    reader = get_roles_reader(cfg)
+                except ValueError as exc:
+                    # No bot token: reports keep working through the user path.
+                    if not _bot_token_warned:
+                        _bot_token_warned = True
+                        logger.warning("Snapshot store disabled: %s", exc)
+                    return None
+                store = SnapshotStore(reader, cfg, cal)
                 store.start()
-                store.wait_ready(COLD_START_WAIT_SECONDS)
                 _snapshot_store = store
-    return _snapshot_store
+    # Wait outside the lock: the first load can take ~30 s and must not pin
+    # every concurrent first request behind it. Returns as soon as the first
+    # attempt ends, even when it failed.
+    store.wait_ready(COLD_START_WAIT_SECONDS)
+    return store
 
 
 def reset_snapshot_store() -> None:
     """Stop and forget the singleton store (tests)."""
-    global _snapshot_store
+    global _snapshot_store, _bot_token_warned
     with _snapshot_store_lock:
         if _snapshot_store is not None:
             _snapshot_store.stop()
         _snapshot_store = None
+        _bot_token_warned = False
 
 
 def set_roles_reader(gateway: JiraGateway | None) -> None:
@@ -601,6 +616,7 @@ def _snapshot_for(
     browsable = browsable_projects(user_gw, username, _identity_cache)
     store = get_snapshot_store(cfg, cal)
     if store is not None:
+        store.ensure_config(cfg, cal)  # config is re-read per request
         keys = [k for k in refresh if k.rsplit("-", 1)[0] in browsable]
         if keys:
             try:
@@ -653,6 +669,7 @@ def _get_next_agenda_item(
     store = get_snapshot_store(cfg, cal)
     if store is None:
         raise RuntimeError("snapshot store disabled")
+    store.ensure_config(cfg, cal)
     username = _username_of(user_gateway)
     browsable = browsable_projects(user_gateway, username, _identity_cache)
     keys = _touched_keys(res, cfg)
@@ -908,7 +925,6 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
         else:
             agenda = agenda[:AGENDA_LIMIT]
 
-        intents = [intent_to_dict(i) for i in intents_for(ident)]
         available_intents = intents_for(ident)
         matched_intents = match_intents(
             text,
@@ -949,10 +965,13 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
             "agenda_url": agenda_url,
             "as_of": as_of.isoformat(),
             "mentioned": mentioned,
-            "intents": intents,
             "matched_intents": matched_intents,
             "hint": hint,
         }
+        # With a key and a matched intent the full list only bloats the reply
+        # past the size target; the model already has the match.
+        if not (mentioned and matched_intents):
+            data["intents"] = [intent_to_dict(i) for i in available_intents]
         kit_update = kit_update_info(kit, await latest_kit)
         if kit_update:
             data["kit_update"] = kit_update

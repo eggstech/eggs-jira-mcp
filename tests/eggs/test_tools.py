@@ -2121,8 +2121,9 @@ class TestNextMatchedIntents:
 
         assert data["matched_intents"][0] == expected
         assert 1 <= len(data["matched_intents"]) <= 3
-        intent_names = {i["name"] for i in data["intents"]}
-        assert set(data["matched_intents"]) <= intent_names
+        if "intents" in data:  # omitted when a key matched an intent
+            intent_names = {i["name"] for i in data["intents"]}
+            assert set(data["matched_intents"]) <= intent_names
 
     @pytest.mark.asyncio
     async def test_user_report_key_favours_triage_intents(self, cfg: EggsConfig):
@@ -2190,6 +2191,11 @@ class _FakeStore:
         self._window = window_start or date(2026, 11, 1)
         self.refreshed: list[list[str]] = []
         self.refresh_error: Exception | None = None
+        self.configs: list[Any] = []
+
+    def ensure_config(self, cfg: Any, cal: Any) -> bool:
+        self.configs.append(cfg)
+        return False
 
     def snapshot(self) -> Any:
         return self._snap
@@ -2499,6 +2505,198 @@ class TestReadToolsFromStore:
         b = tools.get_snapshot_store(cfg, cal)
         assert a is b
         assert len(started) == 1
+
+
+def _heavy_items(n: int) -> list[AgendaItem]:
+    return [
+        AgendaItem(
+            priority=7,
+            key=f"RFID-{i}",
+            project="RFID",
+            title=f"Dev task số {i} cần hoàn thành sớm",
+            say=f"RFID-{i} đang chạy, nhắc người dùng cập nhật tiến độ hôm nay.",
+            actions=[
+                SuggestedAction(
+                    "eggs_finish", {"issue_key": f"RFID-{i}", "dry_run": True}, []
+                ),
+                SuggestedAction(
+                    "eggs_log_work", {"issue_key": f"RFID-{i}"}, ["time_spent"]
+                ),
+            ],
+        )
+        for i in range(1, n + 1)
+    ]
+
+
+class TestNextPayloadSize:
+    @pytest.mark.asyncio
+    async def test_key_with_matched_intent_omits_intents_and_fits_budget(
+        self, cfg: EggsConfig
+    ):
+        user = FakeGateway(user="cuong.huynh", browsable=["RFID", "CP"])
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        text = await _call_tool(
+            cfg,
+            "eggs_next",
+            {"text": "xong RFID-7"},
+            user=user,
+            store=store,
+            agenda=_heavy_items(14),
+        )
+        data = json.loads(text)
+        assert data["me"]["is_lead"] is True
+        assert data["matched_intents"]
+        assert "intents" not in data
+        assert len(json.dumps(data, ensure_ascii=False)) < 6000
+        assert len(text) < 6000
+
+    @pytest.mark.asyncio
+    async def test_key_without_matched_intent_keeps_intents(self, cfg: EggsConfig):
+        user = FakeGateway(user="dev1", browsable=["RFID", "CP"])
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        with patch("mcp_atlassian.eggs.tools.match_intents", return_value=[]):
+            data = json.loads(
+                await _call_tool(
+                    cfg,
+                    "eggs_next",
+                    {"text": "RFID-7"},
+                    user=user,
+                    store=store,
+                    agenda=_items(3),
+                )
+            )
+        assert data["mentioned"] == ["RFID-7"]
+        assert data["matched_intents"] == []
+        assert data["intents"]
+
+    @pytest.mark.asyncio
+    async def test_bare_eggs_keeps_intents(self, cfg: EggsConfig):
+        user = FakeGateway(user="dev1", browsable=["RFID"])
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        data = json.loads(
+            await _call_tool(cfg, "eggs_next", {}, user=user, store=store, agenda=[])
+        )
+        assert data["intents"]
+
+
+class TestStoreConfigAndBotToken:
+    @pytest.mark.asyncio
+    async def test_snapshot_for_passes_fresh_config_to_store(self, cfg: EggsConfig):
+        user = FakeGateway(user="dev1", browsable=["RFID"])
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        await _call_tool(cfg, "eggs_next", {}, user=user, store=store, agenda=[])
+        assert len(store.configs) == 1
+        assert store.configs[0].projects.keys() == cfg.projects.keys()
+
+    @pytest.mark.asyncio
+    async def test_next_after_write_passes_fresh_config_to_store(self, cfg: EggsConfig):
+        from mcp_atlassian.eggs import tools
+        from mcp_atlassian.eggs.actions import ActionResult
+        from mcp_atlassian.eggs.identity import Identity
+
+        store = _store_from(FakeGateway(user="eggsbot"), cfg)
+        user = FakeGateway(user="dev1", browsable=["RFID"])
+        cal = WorkCalendar(cfg.holidays)
+        ident = Identity(username="dev1", display_name="d", roles={}, is_lead=False)
+        with patch.object(tools, "get_snapshot_store", return_value=store):
+            tools._get_next_agenda_item(
+                user,
+                ident,
+                _store_cfg(cfg),
+                cal,
+                datetime.now(TZ),
+                ActionResult(ok=True, message="ok", changes=[], next_actions=[]),
+            )
+        assert len(store.configs) == 1
+
+    def test_missing_bot_token_returns_no_store_and_warns_once(
+        self,
+        cfg: EggsConfig,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        from mcp_atlassian.eggs import tools
+
+        monkeypatch.delenv("EGGS_SNAPSHOT_CACHE", raising=False)
+
+        def boom(c: Any = None) -> Any:
+            raise ValueError("Thiếu biến môi trường EGGS_BOT_TOKEN")
+
+        monkeypatch.setattr(tools, "get_roles_reader", boom)
+        cal = WorkCalendar(cfg.holidays)
+        with caplog.at_level("WARNING"):
+            assert tools.get_snapshot_store(cfg, cal) is None
+            assert tools.get_snapshot_store(cfg, cal) is None
+        warnings = [r for r in caplog.records if "EGGS_BOT_TOKEN" in r.getMessage()]
+        assert len(warnings) == 1
+
+    @pytest.mark.asyncio
+    async def test_report_tool_works_when_bot_token_missing(
+        self, cfg: EggsConfig, monkeypatch: pytest.MonkeyPatch
+    ):
+        from mcp_atlassian.eggs import tools
+
+        monkeypatch.delenv("EGGS_SNAPSHOT_CACHE", raising=False)
+
+        def boom(c: Any = None) -> Any:
+            raise ValueError("Thiếu biến môi trường EGGS_BOT_TOKEN")
+
+        monkeypatch.setattr(tools, "get_roles_reader", boom)
+        user = FakeGateway(
+            user="dev1", issues={"RFID-EPIC": _epic("RFID-EPIC", "RFID", "E")}
+        )
+        server = FastMCP("test_jira")
+        register_eggs_tools(server, force=True)
+        with (
+            patch(
+                "mcp_atlassian.eggs.tools.load_config",
+                return_value=_store_cfg(cfg),
+            ),
+            patch(
+                "mcp_atlassian.eggs.tools.get_user_gateway",
+                AsyncMock(return_value=user),
+            ),
+        ):
+            res = await server.call_tool("eggs_workstream_status", {})
+        assert "as_of:" in res.content[0].text
+
+    def test_cold_start_wait_happens_outside_the_lock(
+        self, cfg: EggsConfig, monkeypatch: pytest.MonkeyPatch
+    ):
+        import threading
+
+        from mcp_atlassian.eggs import tools
+
+        monkeypatch.delenv("EGGS_SNAPSHOT_CACHE", raising=False)
+        waiting = threading.Event()
+        release = threading.Event()
+
+        class _S:
+            def __init__(self, *a: Any, **k: Any) -> None: ...
+
+            def start(self) -> None: ...
+
+            def stop(self) -> None: ...
+
+            def wait_ready(self, t: float) -> bool:
+                waiting.set()
+                release.wait(5)
+                return True
+
+        monkeypatch.setattr(tools, "SnapshotStore", _S)
+        monkeypatch.setattr(tools, "get_roles_reader", lambda c=None: object())
+        cal = WorkCalendar(cfg.holidays)
+        t = threading.Thread(target=tools.get_snapshot_store, args=(cfg, cal))
+        t.start()
+        try:
+            assert waiting.wait(5)
+            got = tools._snapshot_store_lock.acquire(blocking=False)
+            if got:
+                tools._snapshot_store_lock.release()
+            assert got, "wait_ready must not hold _snapshot_store_lock"
+        finally:
+            release.set()
+            t.join(5)
 
 
 class TestReportsIndependentOfBotToken:
