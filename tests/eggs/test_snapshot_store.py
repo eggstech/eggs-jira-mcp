@@ -627,3 +627,76 @@ def test_filter_snapshot_recomputes_escalation_with_hidden_epic(cfg, cal):
     assert got.owner != "cp.owner"
     assert got.owner is None or "cp.owner" not in got.owner
     assert snap.escalations["RIV-1"].owner == "cp.owner"  # input untouched
+
+
+def test_wait_ready_returns_promptly_when_first_load_fails(cfg, cal):
+    import time
+
+    gw = FakeGateway(server_now=NOW, errors_on_search={"project in": JiraError("down")})
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    t0 = time.monotonic()
+    assert store.wait_ready(5) is False
+    assert time.monotonic() - t0 < 1
+
+
+def test_wait_ready_wakes_when_failed_attempt_finishes_in_background(cfg, cal):
+    import time
+
+    gw = FakeGateway(server_now=NOW, errors_on_search={"project in": JiraError("down")})
+    store, _, _ = make(cfg, cal, gw)
+    threading.Timer(0.05, store.full_load).start()
+    t0 = time.monotonic()
+    assert store.wait_ready(5) is False
+    assert time.monotonic() - t0 < 2
+
+
+def test_ensure_config_same_config_is_noop(cfg, cal):
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    assert store.ensure_config(dataclasses.replace(cfg), cal) is False
+    assert store.snapshot() is not None
+
+
+def test_ensure_config_change_stops_serving_old_data_until_reload(cfg, cal):
+    gw = FakeGateway(
+        issues={
+            "HMKPOS-1": raw("HMKPOS-1"),
+            "NEWP-1": raw("NEWP-1", project="NEWP"),
+        },
+        server_now=NOW,
+    )
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    new_cfg = dataclasses.replace(
+        cfg,
+        projects={
+            **cfg.projects,
+            "NEWP": ProjectConfig(key="NEWP", default_lead_ba="lead"),
+        },
+    )
+    assert store.ensure_config(new_cfg, cal) is True
+    # derived under the old config must not be served as fresh
+    assert store.snapshot() is None
+    assert store.full_load() is True
+    snap = store.snapshot()
+    assert snap is not None and "NEWP-1" in snap.issues
+
+
+def test_ensure_config_change_triggers_background_reload(cfg, cal, monkeypatch):
+    monkeypatch.setattr(ss, "INCREMENTAL_SECONDS", 60)
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, _, _ = make(cfg, cal, gw)
+    store.start()
+    assert store.wait_ready(5)
+    new_cfg = dataclasses.replace(cfg, holidays=frozenset({date(2026, 12, 1)}))
+    store.ensure_config(new_cfg, WorkCalendar(new_cfg.holidays))
+    deadline = threading.Event()
+    for _ in range(200):
+        if store.snapshot() is not None:
+            break
+        deadline.wait(0.025)
+    store.stop()
+    assert store.snapshot() is not None
+    assert store._state.loaded_for[1] == config_fingerprint(new_cfg)

@@ -245,7 +245,10 @@ class SnapshotStore:
         self._derive_lock = threading.Lock()  # serialises reader re-derivations
         self._full_lock = threading.Lock()  # one full load at a time
         self._overlay: dict[str, Issue | None] | None = None  # set during full load
-        self._ready = threading.Event()
+        self._ready = threading.Event()  # first full load succeeded
+        self._attempted = threading.Event()  # first full load finished (ok or not)
+        self._wake = threading.Event()  # nudges the background loop
+        self._fingerprint = config_fingerprint(cfg)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -263,6 +266,8 @@ class SnapshotStore:
             return None
         if self._clock() - state.last_success > STALE_SECONDS:
             return None
+        if state.loaded_for[1] != self._fingerprint:
+            return None  # fetched under another config; wait for the reload
         key = self._derive_key()
         if state.derived_for == key:
             return state.derived
@@ -281,8 +286,40 @@ class SnapshotStore:
         return self._cal.add_working_days(self._today_fn(), -_WORKLOG_WORKING_DAYS)
 
     def wait_ready(self, timeout: float) -> bool:
-        """Block until the first full load has succeeded or ``timeout`` passes."""
-        return self._ready.wait(timeout)
+        """Block until the first full load finishes or ``timeout`` passes.
+
+        Wakes as soon as the first attempt ends, whether it succeeded or not.
+
+        Returns:
+            ``True`` only when data is loaded.
+        """
+        self._attempted.wait(timeout)
+        return self._ready.is_set()
+
+    def ensure_config(self, cfg: EggsConfig, cal: WorkCalendar) -> bool:
+        """Adopt a freshly loaded config; a changed one triggers a full reload.
+
+        Data fetched under the previous config is not served (``snapshot()``
+        returns ``None``) until the background loop has reloaded, so callers
+        use their fallback path meanwhile.
+
+        Args:
+            cfg: Config just read from disk.
+            cal: Working calendar built from ``cfg``.
+
+        Returns:
+            ``True`` when the config changed.
+        """
+        fingerprint = config_fingerprint(cfg)
+        if fingerprint == self._fingerprint:
+            return False
+        with self._swap:  # cheap lock: never wait behind a fetching writer
+            self._cfg = cfg
+            self._cal = cal
+            self._tz = ZoneInfo(cfg.timezone)
+            self._fingerprint = fingerprint
+        self._wake.set()
+        return True
 
     # ----------------------------------------------------------------- writes
 
@@ -306,6 +343,7 @@ class SnapshotStore:
         finally:
             with self._lock:
                 self._overlay = None
+            self._attempted.set()
             self._full_lock.release()
 
     def refresh_incremental(self) -> None:
@@ -366,6 +404,7 @@ class SnapshotStore:
     def stop(self) -> None:
         """Ask the background thread to exit after its current step."""
         self._stop.set()
+        self._wake.set()
 
     # --------------------------------------------------------------- internal
 
@@ -375,7 +414,9 @@ class SnapshotStore:
                 self._tick()
             except Exception:  # noqa: BLE001
                 logger.warning("Snapshot store tick failed", exc_info=True)
-            if self._stop.wait(INCREMENTAL_SECONDS):
+            self._wake.wait(INCREMENTAL_SECONDS)
+            self._wake.clear()
+            if self._stop.is_set():
                 break
 
     def _tick(self) -> None:
@@ -392,7 +433,7 @@ class SnapshotStore:
         self.refresh_incremental()
 
     def _derive_key(self) -> tuple[date, str]:
-        return (self._today_fn(), config_fingerprint(self._cfg))
+        return (self._today_fn(), self._fingerprint)
 
     def _since(self, today: date) -> datetime:
         return datetime(today.year, today.month, today.day, 0, 0, tzinfo=self._tz)
@@ -416,7 +457,7 @@ class SnapshotStore:
         with self._lock:
             self._overlay = {}
         today = self._today_fn()
-        key = (today, config_fingerprint(self._cfg))
+        key = (today, self._fingerprint)
         mark = self._gateway.server_time()
         raw = self._gateway.search(
             snapshot_jql(self._cfg),
@@ -540,7 +581,7 @@ class SnapshotStore:
                 worklogs=worklogs,
                 worklog_since=wl_start,
                 derived=derived,
-                derived_for=(today, config_fingerprint(self._cfg)),
+                derived_for=(today, self._fingerprint),
                 last_success=now if refreshed else state.last_success,
                 as_of=datetime.now(self._tz) if refreshed else state.as_of,
                 server_mark=server_mark,
