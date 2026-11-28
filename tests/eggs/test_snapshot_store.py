@@ -184,10 +184,11 @@ def test_incremental_uses_server_time_minus_two_minutes(cfg, cal):
     store.refresh_incremental()
     jql = gw.jql_queries[-1]
     # window starts at the previous good cycle (t0) minus the overlap
-    assert jql == ('project in (HMKPOS) AND updated >= "2026/11/18 09:58"')
+    # relative JQL: independent of the bot user's profile timezone
+    assert jql == "project in (HMKPOS) AND updated >= -3m"  # 10:01:30 - 09:58:30
     gw.server_now = t1 + timedelta(minutes=5)
     store.refresh_incremental()
-    assert gw.jql_queries[-1].endswith('updated >= "2026/11/18 09:59"')
+    assert gw.jql_queries[-1].endswith("updated >= -7m")  # 10:06:30 - 09:59:30
 
 
 def test_refresh_keys_updates_only_those_keys(cfg, cal):

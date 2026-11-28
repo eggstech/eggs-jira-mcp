@@ -19,6 +19,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import logging
+import math
 import re
 import threading
 import time
@@ -460,7 +461,10 @@ class SnapshotStore:
         mark = self._gateway.server_time()
         cutoff = state.server_mark - UPDATED_OVERLAP
         active = sorted(self._active_projects())
-        jql = f'updated >= "{cutoff.strftime("%Y/%m/%d %H:%M")}"'
+        # Relative JQL: an absolute "yyyy/MM/dd HH:mm" is read in the bot user's
+        # profile timezone and could land in the future (silently empty result).
+        minutes = max(1, math.ceil((mark - cutoff).total_seconds() / 60))
+        jql = f"updated >= -{minutes}m"
         if active:
             jql = f"project in ({', '.join(active)}) AND {jql}"
         raw = self._gateway.search(
