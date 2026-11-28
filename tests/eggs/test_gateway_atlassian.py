@@ -733,3 +733,17 @@ def test_browsable_projects_returns_keys(mock_client):
     mock_client.get.return_value = [{"key": "RIV"}, {"key": "CP"}]
     assert AtlassianGateway(mock_client).browsable_projects() == ["RIV", "CP"]
     mock_client.get.assert_called_once_with("rest/api/2/project")
+
+
+def test_search_parallel_raises_on_malformed_page():
+    client = _paged_client(130)
+    real = client.jql.side_effect
+
+    def jql(query, start=0, **kw):
+        if start == 50:
+            return None
+        return real(query, start=start, **kw)
+
+    client.jql.side_effect = jql
+    with pytest.raises(JiraError):
+        AtlassianGateway(client).search("project = P", ["summary"], max_workers=6)

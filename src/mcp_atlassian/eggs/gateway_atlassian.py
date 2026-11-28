@@ -82,7 +82,8 @@ class AtlassianGateway(JiraGateway):
         if max_workers > 1:
             first = fetch(0)
             if not isinstance(first, dict):
-                return []
+                msg = "Malformed search response for page at startAt=0"
+                raise JiraError(msg)
             issues: list[dict] = list(first.get("issues", []))
             total = first.get("total", 0)
             if not issues or len(issues) >= total:
@@ -90,9 +91,11 @@ class AtlassianGateway(JiraGateway):
             starts = range(len(issues), total, page_size)
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 pages = list(pool.map(fetch, starts))
-            for page in pages:
-                if isinstance(page, dict):
-                    issues.extend(page.get("issues", []))
+            for start, page in zip(starts, pages, strict=True):
+                if not isinstance(page, dict):
+                    msg = f"Malformed search response for page at startAt={start}"
+                    raise JiraError(msg)
+                issues.extend(page.get("issues", []))
             return issues
 
         issues = []
