@@ -41,8 +41,13 @@ def extract_issue_key(args: Mapping[str, Any]) -> str | None:
 
 
 def extract_dry_run(args: Mapping[str, Any]) -> bool | None:
-    if "dry_run" in args and args["dry_run"] is not None:
-        return bool(args["dry_run"])
+    value = args.get("dry_run")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "false"):
+            return text == "true"
     return None
 
 

@@ -35,7 +35,18 @@ def test_extract_issue_key(args, expected):
 
 @pytest.mark.parametrize(
     ("args", "expected"),
-    [({"dry_run": True}, True), ({"dry_run": False}, False), ({}, None)],
+    [
+        ({"dry_run": True}, True),
+        ({"dry_run": False}, False),
+        ({}, None),
+        ({"dry_run": "false"}, False),
+        ({"dry_run": "FALSE"}, False),
+        ({"dry_run": "True"}, True),
+        ({"dry_run": "true"}, True),
+        ({"dry_run": "maybe"}, None),
+        ({"dry_run": 1}, None),
+        ({"dry_run": None}, None),
+    ],
 )
 def test_extract_dry_run(args, expected):
     assert extract_dry_run(args) is expected
