@@ -959,7 +959,6 @@ class TestEggsToolBehavior:
             assert "Không tìm thấy workstream nào" not in text
             assert "RFID-EPIC" in text
 
-        clear_identity_cache()  # the second bot gateway has different members
         server = FastMCP("test_jira")
         register_eggs_tools(server, force=True)
 
@@ -2365,7 +2364,7 @@ class TestReadToolsFromStore:
             cfg, "eggs_next", {"text": "xong CP-3 nhé"}, user=user, store=store
         )
         assert "CP-3" not in text
-        assert all("CP-3" not in k for k in store.refreshed)
+        assert store.refreshed == []
         assert json.loads(text)["mentioned"] == []
 
     @pytest.mark.asyncio
@@ -2481,3 +2480,62 @@ class TestReadToolsFromStore:
         b = tools.get_snapshot_store(cfg, cal)
         assert a is b
         assert len(started) == 1
+
+
+class TestReportsIndependentOfBotToken:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["eggs_workstream_status", "eggs_daily_report"])
+    async def test_cache_off_bot_failure_still_returns_report(
+        self, cfg: EggsConfig, monkeypatch: pytest.MonkeyPatch, name: str
+    ):
+        monkeypatch.setenv("EGGS_SNAPSHOT_CACHE", "off")
+        issues = {
+            "RFID-EPIC": {
+                "key": "RFID-EPIC",
+                "fields": {
+                    "project": {"key": "RFID"},
+                    "issuetype": {"name": "Epic", "subtask": False},
+                    "status": {"name": "DEV To Do"},
+                    "summary": "RFID Epic 1",
+                },
+            }
+        }
+        user = FakeGateway(user="dev1", issues=issues)
+        server = FastMCP("test_jira")
+        register_eggs_tools(server, force=True)
+        with (
+            patch(
+                "mcp_atlassian.eggs.tools.load_config",
+                return_value=_store_cfg(cfg),
+            ),
+            patch(
+                "mcp_atlassian.eggs.tools.get_user_gateway",
+                AsyncMock(return_value=user),
+            ),
+            patch(
+                "mcp_atlassian.eggs.tools.get_roles_reader",
+                side_effect=ValueError("bot down"),
+            ),
+        ):
+            res = await server.call_tool(name, {})
+        text = res.content[0].text
+        assert "bot down" not in text
+        assert "as_of:" in text
+        assert ("RFID-EPIC" in text) or name == "eggs_daily_report"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "name", ["eggs_next", "eggs_workstream_status", "eggs_daily_report"]
+    )
+    async def test_fallback_path_filters_by_browsable(self, cfg: EggsConfig, name: str):
+        issues = {
+            "RFID-1": _dev_task("RFID-1"),
+            "CP-3": _dev_task("CP-3", summary="secret"),
+        }
+        user = FakeGateway(user="dev1", issues=issues, browsable=["RFID"])
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+        store._snap = None  # unusable -> user-PAT fallback
+        text = await _call_tool(cfg, name, {}, user=user, store=store)
+        assert any(c[0] == "search" for c in user.calls)
+        assert "CP-3" not in text
+        assert "secret" not in text

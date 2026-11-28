@@ -563,6 +563,12 @@ def _as_of_line(as_of: datetime) -> str:
     return f"\n\nas_of: {as_of.isoformat()}"
 
 
+def _username_of(user_gw: JiraGateway) -> str:
+    """Return the user's Jira username (cached ``myself``); no bot token needed."""
+    me = user_gw.myself()
+    return str(me.get("name") or me.get("key") or "")
+
+
 def _snapshot_for(
     user_gw: JiraGateway,
     username: str,
@@ -921,14 +927,11 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
         """Xem bảng theo dõi tiến độ Actor của Epic hoặc dự án."""
         cfg = await asyncio.to_thread(load_config)
         user_gw = await get_user_gateway(ctx, write=False)
-        roles_gw = await asyncio.to_thread(get_roles_reader, cfg)
-        ident = await asyncio.to_thread(
-            resolve_identity, user_gw, roles_gw, cfg, _identity_cache
-        )
+        username = await asyncio.to_thread(_username_of, user_gw)
         cal = WorkCalendar(cfg.holidays)
         now = datetime.now(ZoneInfo(cfg.timezone))
         snapshot, as_of = await asyncio.to_thread(
-            _snapshot_for, user_gw, ident.username, cfg, cal, now
+            _snapshot_for, user_gw, username, cfg, cal, now
         )
         stamp = _as_of_line(as_of)
 
@@ -972,14 +975,11 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
         """Báo cáo tổng hợp tình hình công việc trong ngày."""
         cfg = await asyncio.to_thread(load_config)
         user_gw = await get_user_gateway(ctx, write=False)
-        roles_gw = await asyncio.to_thread(get_roles_reader, cfg)
-        ident = await asyncio.to_thread(
-            resolve_identity, user_gw, roles_gw, cfg, _identity_cache
-        )
+        username = await asyncio.to_thread(_username_of, user_gw)
         cal = WorkCalendar(cfg.holidays)
         now = datetime.now(ZoneInfo(cfg.timezone))
         snapshot, as_of = await asyncio.to_thread(
-            _snapshot_for, user_gw, ident.username, cfg, cal, now
+            _snapshot_for, user_gw, username, cfg, cal, now
         )
         rendered = await asyncio.to_thread(
             render_report, snapshot, cfg, project=project
