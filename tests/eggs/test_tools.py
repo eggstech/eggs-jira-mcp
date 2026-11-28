@@ -473,6 +473,10 @@ class TestEggsToolBehavior:
                 ),
             ),
             patch("mcp_atlassian.eggs.tools.build_agenda", return_value=[next_item]),
+            patch(
+                "mcp_atlassian.eggs.tools.get_snapshot_store",
+                return_value=_store_from(FakeGateway(user="eggsbot"), cfg),
+            ),
         ):
             res_str = await server.call_tool(
                 "eggs_start", {"key": "RFID-10", "dry_run": False}
@@ -1162,7 +1166,7 @@ class TestEggsToolBehavior:
             gw = await get_user_gateway(mock_ctx_with_token, write=True)
             assert gw is not None
 
-    def test_attach_next_agenda_item_failure_adds_warning_message(
+    def test_attach_next_agenda_item_failure_adds_hint_without_scanning(
         self, cfg: EggsConfig
     ):
         res = ActionResult(
@@ -1172,14 +1176,17 @@ class TestEggsToolBehavior:
         cal = WorkCalendar(cfg.holidays)
         now = datetime.now(ZoneInfo(cfg.timezone))
 
-        # Faulty gateway that raises when building snapshot
-        faulty_gw = MagicMock()
-        faulty_gw.search.side_effect = RuntimeError("Connection dropped")
+        # Cache off (store None): no full scan, hint instead of `next`.
+        gw = MagicMock()
+        gw.search.side_effect = RuntimeError("Connection dropped")
 
-        attached = _attach_next_agenda_item(res, faulty_gw, ident, cfg, cal, now)
+        attached = _attach_next_agenda_item(res, gw, ident, cfg, cal, now)
         assert attached.ok is True
-        assert "Thực hiện thành công." in attached.message
-        assert "Không lấy được việc tiếp theo." in attached.message
+        assert attached.next is None
+        assert (
+            attached.message == "Thực hiện thành công. Gõ /eggs để xem việc tiếp theo."
+        )
+        gw.search.assert_not_called()
 
     def test_get_roles_reader_thread_safe_singleton_with_lock(
         self, cfg: EggsConfig, monkeypatch: pytest.MonkeyPatch
@@ -2568,3 +2575,123 @@ class TestReportsIndependentOfBotToken:
             assert "CP-3" not in text
             assert "CP-EPIC" not in text
             assert "secret" not in text
+
+
+# --------------------------------------------------------------------------
+# Task 6: `next` after writes comes from the shared store, never a full scan
+# --------------------------------------------------------------------------
+
+_HINT = "Gõ /eggs để xem việc tiếp theo."
+
+
+def _hierarchy_issues() -> dict[str, dict]:
+    sub = _dev_task("RFID-12")
+    sub["fields"]["parent"] = {"key": "RFID-11"}
+    story = {
+        "key": "RFID-11",
+        "fields": {
+            "project": {"key": "RFID"},
+            "issuetype": {"name": "Story", "subtask": False},
+            "status": {"name": "Dev In Progress"},
+            "summary": "Story RFID-11",
+            "customfield_epic_link": "RFID-10",
+        },
+    }
+    return {
+        "RFID-10": _epic("RFID-10", "RFID", "Epic"),
+        "RFID-11": story,
+        "RFID-12": sub,
+    }
+
+
+async def _finish_with_store(
+    cfg: EggsConfig, user: FakeGateway, store: Any, key: str = "RFID-12"
+) -> dict:
+    ok = ActionResult(
+        ok=True, message=f"Đã hoàn thành {key}.", changes=[], next_actions=[]
+    )
+    with patch("mcp_atlassian.eggs.tools.Actions.finish", return_value=ok):
+        return json.loads(
+            await _call_tool(
+                cfg,
+                "eggs_finish",
+                {"key": key, "dry_run": False},
+                user=user,
+                store=store,
+                agenda=_items(1),
+            )
+        )
+
+
+class TestWriteNextFromStore:
+    @pytest.mark.asyncio
+    async def test_write_next_refreshes_key_parent_and_epic(self, cfg: EggsConfig):
+        cfg = dataclasses.replace(
+            cfg, fields={**cfg.fields, "epic_link": "customfield_epic_link"}
+        )
+        issues = _hierarchy_issues()
+        user = FakeGateway(user="dev1", browsable=["RFID", "CP"], issues=issues)
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+
+        data = await _finish_with_store(cfg, user, store)
+
+        assert len(store.refreshed) == 1
+        assert set(store.refreshed[0]) == {"RFID-12", "RFID-11", "RFID-10"}
+        assert data["next"]["key"] == "RFID-1"
+        assert _HINT not in data["message"]
+
+    @pytest.mark.asyncio
+    async def test_write_next_omitted_when_store_unusable(self, cfg: EggsConfig):
+        issues = _hierarchy_issues()
+        user = FakeGateway(user="dev1", browsable=["RFID", "CP"], issues=issues)
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+        store._snap = None
+        user.search_calls = []
+        orig = user.search
+
+        def spy(jql: str, *a: Any, **k: Any) -> Any:
+            user.search_calls.append(jql)
+            return orig(jql, *a, **k)
+
+        user.search = spy  # type: ignore[method-assign]
+
+        data = await _finish_with_store(cfg, user, store)
+
+        assert data["next"] is None
+        assert data["message"].endswith(_HINT)
+        assert " " + _HINT in data["message"]
+        assert not [j for j in user.search_calls if "updated" in j or "assignee" in j]
+
+    @pytest.mark.asyncio
+    async def test_write_next_omitted_when_store_missing(self, cfg: EggsConfig):
+        issues = _hierarchy_issues()
+        user = FakeGateway(user="dev1", browsable=["RFID", "CP"], issues=issues)
+        with patch("mcp_atlassian.eggs.tools._make_snapshot") as full_scan:
+            data = await _finish_with_store(cfg, user, None)
+        full_scan.assert_not_called()
+        assert data["next"] is None
+        assert data["message"].endswith(_HINT)
+
+    @pytest.mark.asyncio
+    async def test_write_next_omitted_when_refresh_fails(self, cfg: EggsConfig):
+        issues = _hierarchy_issues()
+        user = FakeGateway(user="dev1", browsable=["RFID", "CP"], issues=issues)
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+        store.refresh_error = RuntimeError("bot token rejected")
+
+        data = await _finish_with_store(cfg, user, store)
+
+        assert data["ok"] is True
+        assert data["next"] is None
+        assert data["message"].endswith(_HINT)
+
+    @pytest.mark.asyncio
+    async def test_write_next_respects_browsable_projects(self, cfg: EggsConfig):
+        issues = _hierarchy_issues()
+        user = FakeGateway(user="dev1", browsable=["CP"], issues=issues)
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+
+        data = await _finish_with_store(cfg, user, store)
+
+        assert store.refreshed == []
+        assert data["ok"] is True

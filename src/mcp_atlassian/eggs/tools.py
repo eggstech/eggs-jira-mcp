@@ -47,7 +47,7 @@ from mcp_atlassian.eggs.identity import (
 )
 from mcp_atlassian.eggs.kit_version import latest_version as latest_kit_version
 from mcp_atlassian.eggs.kit_version import update_info as kit_update_info
-from mcp_atlassian.eggs.links import enrich_result
+from mcp_atlassian.eggs.links import enrich_result, find_issue_keys
 from mcp_atlassian.eggs.plan import PlanError, dump_plan, parse_plan
 from mcp_atlassian.eggs.plan_apply import apply_plan, export_epic
 from mcp_atlassian.eggs.plan_validate import load_plan_context, validate_plan
@@ -623,22 +623,65 @@ def _snapshot_for(
     return filter_snapshot(raw, browsable, cfg, cal), now
 
 
+_NEXT_UNAVAILABLE_HINT = "Gõ /eggs để xem việc tiếp theo."
+
+
+def _touched_keys(res: ActionResult, cfg: EggsConfig) -> list[str]:
+    """Issue keys of configured projects named anywhere in a write result.
+
+    Uses the same scan as the ``issue_links`` map the tool wrapper adds, so the
+    bulk tools (plan_apply, migrate_epic, end_day, release, uat) are covered by
+    whatever keys they report in ``message`` and ``changes``.
+    """
+    text = json.dumps(action_result_to_dict(res), ensure_ascii=False)
+    keys: list[str] = find_issue_keys(text, list(cfg.projects))
+    return keys
+
+
 def _get_next_agenda_item(
     user_gateway: JiraGateway,
     identity: Identity,
     cfg: EggsConfig,
     cal: WorkCalendar,
     now: datetime,
-) -> tuple[AgendaItem | None, bool]:
-    try:
-        tz = ZoneInfo(cfg.timezone)
-        today = now.astimezone(tz).date()
-        snapshot = _make_snapshot(user_gateway, cfg, cal, today=today, now=now)
-        agenda = build_agenda(snapshot, identity, cfg, now, cal)
-        return (agenda[0] if agenda else None), False
-    except Exception as e:  # noqa: BLE001
-        logger.warning("Could not compute next agenda item: %s", e)
-        return None, True
+    res: ActionResult,
+) -> AgendaItem | None:
+    """Refresh what a write touched in the shared store and return the top item.
+
+    Never scans Jira: raises when the store is missing or unusable.
+    """
+    store = get_snapshot_store(cfg, cal)
+    if store is None:
+        raise RuntimeError("snapshot store disabled")
+    username = _username_of(user_gateway)
+    browsable = browsable_projects(user_gateway, username, _identity_cache)
+    keys = _touched_keys(res, cfg)
+    before = store.snapshot()
+    touched: dict[str, None] = dict.fromkeys(keys)
+    if before is not None:
+        # Two hops: sub-task -> story -> epic (epic progress changes too).
+        frontier = list(keys)
+        for _ in range(2):
+            nxt: list[str] = []
+            for key in frontier:
+                issue = before.issues.get(key)
+                if issue is None:
+                    continue
+                for rel in (issue.parent_key, issue.epic_key):
+                    if rel and rel not in touched:
+                        touched[rel] = None
+                        nxt.append(rel)
+            frontier = nxt
+    wanted = [k for k in touched if k.rsplit("-", 1)[0] in browsable]
+    if wanted:
+        store.refresh_keys(wanted)
+    snap = store.snapshot()
+    if snap is None:
+        raise RuntimeError("snapshot store unusable")
+    agenda = build_agenda(
+        filter_snapshot(snap, browsable, cfg, cal), identity, cfg, now, cal
+    )
+    return agenda[0] if agenda else None
 
 
 def _attach_next_agenda_item(
@@ -649,15 +692,18 @@ def _attach_next_agenda_item(
     cal: WorkCalendar,
     now: datetime,
 ) -> ActionResult:
-    next_it, failed = _get_next_agenda_item(user_gateway, identity, cfg, cal, now)
-    new_message = res.message
-    if failed:
-        suffix = "Không lấy được việc tiếp theo."
-        if new_message:
-            new_message = f"{new_message} {suffix}"
-        else:
-            new_message = suffix
-    return dataclasses.replace(res, message=new_message, next=next_it)
+    """Attach the next agenda item from the store; never full-scans after a write."""
+    try:
+        next_it = _get_next_agenda_item(user_gateway, identity, cfg, cal, now, res)
+    except Exception as e:  # noqa: BLE001 - the write already succeeded
+        logger.warning("Could not compute next agenda item: %s", e)
+        message = (
+            f"{res.message} {_NEXT_UNAVAILABLE_HINT}"
+            if res.message
+            else _NEXT_UNAVAILABLE_HINT
+        )
+        return dataclasses.replace(res, message=message, next=None)
+    return dataclasses.replace(res, next=next_it)
 
 
 def _is_eggs_enabled() -> bool:
