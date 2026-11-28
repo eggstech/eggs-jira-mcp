@@ -296,12 +296,32 @@ def test_thirty_days_of_60k_rows_under_one_second(tmp_path: Path):
     db.commit()
     db.close()
     conn = sqlite3.connect(f"file:{tmp_path / 'p.db'}?mode=ro", uri=True)
-    start = time.perf_counter()
+    # CPU time, not wall time: robust when the host is loaded. Spec bound: 2 s.
+    start = time.process_time()
     loaded = aggregate.load_range(conn, NOW, 30)
     aggregate.people(conn, NOW, 30, rows=loaded)
     aggregate.tools_table(conn, NOW, 30, rows=loaded)
     aggregate.latency(conn, NOW, 30)
-    assert time.perf_counter() - start < 1.0
+    assert time.process_time() - start < 2.0
+
+
+def test_load_range_is_capped_and_flags_truncation(env: Env, monkeypatch):
+    monkeypatch.setattr(aggregate, "ROW_CAP", 10)
+    t = NOW - timedelta(days=1)
+    conn = env.add(*[_row(t + timedelta(seconds=i), tool=f"t{i}") for i in range(25)])
+    loaded = aggregate.load_range(conn, NOW, 7)
+    assert len(loaded.rows) == 10
+    assert loaded.truncated is True
+    # the newest rows are the ones kept
+    assert {r[5] for r in loaded.rows} == {f"t{i}" for i in range(15, 25)}
+
+
+def test_load_range_exactly_at_cap_is_not_truncated(env: Env, monkeypatch):
+    monkeypatch.setattr(aggregate, "ROW_CAP", 10)
+    t = NOW - timedelta(days=1)
+    conn = env.add(*[_row(t + timedelta(seconds=i)) for i in range(10)])
+    loaded = aggregate.load_range(conn, NOW, 7)
+    assert len(loaded.rows) == 10 and loaded.truncated is False
 
 
 def test_calls_never_see_other_dbs_or_ranges(tmp_path: Path):

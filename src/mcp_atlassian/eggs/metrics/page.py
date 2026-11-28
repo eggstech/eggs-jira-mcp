@@ -47,6 +47,7 @@ class DashboardData:
     dead: DeadTools
     people: list[PersonRow]
     tools: list[ToolRow]
+    truncated: bool = False
 
 
 def _e(value: object) -> str:
@@ -110,6 +111,11 @@ def render_dashboard(data: DashboardData, days: int) -> str:
         f'<p class="note">Ghi từ {_e(_fmt_date(ov.started_at))}. '
         "Ngày tính theo giờ Việt Nam.</p>",
     ]
+    if data.truncated:
+        parts.append(
+            '<p class="warn">Dữ liệu quá nhiều: phễu, người dùng và công cụ '
+            "chỉ tính trên các lượt gần nhất.</p>"
+        )
     if ov.dropped:
         parts.append(
             f'<p class="warn">Đã bỏ {_e(ov.dropped)} lượt ghi vì hàng đợi đầy.</p>'

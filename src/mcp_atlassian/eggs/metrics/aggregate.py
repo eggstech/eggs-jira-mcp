@@ -168,17 +168,26 @@ class RangeRows:
     """Rows of one range, loaded once and shared by funnel/people/tools_table."""
 
     rows: tuple[_Row, ...]
+    truncated: bool = False
 
 
 def load_range(conn: sqlite3.Connection, now: datetime, days: int) -> RangeRows:
-    """One scan of [now - days, now]; pass the result to the aggregators."""
+    """One scan of the latest ROW_CAP rows of [now - days, now].
+
+    Bounded memory regardless of table size; ``truncated`` is set when older
+    rows in the range were left out.
+    """
     start, end = _range(now, days)
-    rows = conn.execute(
+    cur = conn.execute(
         f"SELECT ts, {_EPOCH}, username, role, client, tool, issue_key, "  # noqa: S608
-        "dry_run, outcome FROM calls WHERE ts >= ? AND ts <= ?",
-        (start, end),
-    ).fetchall()
-    return RangeRows(tuple(rows))
+        "dry_run, outcome FROM calls WHERE ts >= ? AND ts <= ? "
+        "ORDER BY ts DESC LIMIT ?",
+        (start, end, ROW_CAP + 1),
+    )
+    rows = cur.fetchmany(ROW_CAP)
+    truncated = cur.fetchone() is not None
+    cur.close()
+    return RangeRows(tuple(rows), truncated)
 
 
 def _funnel_outcomes(
