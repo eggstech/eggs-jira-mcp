@@ -379,3 +379,38 @@ def test_identity_extra_lead_users_are_lead():
     for name, expected in (("Viet.Le", True), ("henry", True), ("tuan.bui", False)):
         user_gw = FakeGateway(me={"name": name, "displayName": name})
         assert resolve_identity(user_gw, bot_gw, cfg).is_lead is expected
+
+
+def test_browsable_projects_cached_for_ttl():
+    from mcp_atlassian.eggs.identity import browsable_projects
+
+    now = [0.0]
+    cache = IdentityCache(clock=lambda: now[0])
+    gw = FakeGateway(browsable=["RIV", "CP"])
+    calls = []
+    orig = gw.browsable_projects
+    gw.browsable_projects = lambda: (calls.append(1), orig())[1]  # type: ignore[method-assign]
+    assert browsable_projects(gw, "alice", cache) == frozenset({"RIV", "CP"})
+    now[0] = 599
+    browsable_projects(gw, "alice", cache)
+    assert len(calls) == 1
+    now[0] = 601
+    browsable_projects(gw, "alice", cache)
+    assert len(calls) == 2
+
+
+def test_browsable_projects_error_propagates_and_is_not_cached():
+    import pytest
+
+    from mcp_atlassian.eggs.identity import browsable_projects
+
+    cache = IdentityCache()
+    gw = FakeGateway(browsable=["RIV"])
+
+    def boom() -> list[str]:
+        raise RuntimeError("jira down")
+
+    gw.browsable_projects = boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        browsable_projects(gw, "alice", cache)
+    assert cache.get_browsable("alice") is None

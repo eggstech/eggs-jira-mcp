@@ -33,6 +33,7 @@ class IdentityCache:
         self.ttl_seconds = ttl_seconds
         self.clock = clock
         self._project_roles: dict[str, tuple[dict[str, list[str]], float]] = {}
+        self._browsable: dict[str, tuple[frozenset[str], float]] = {}
 
     def get_project_role_members(self, project: str) -> dict[str, list[str]] | None:
         if project not in self._project_roles:
@@ -48,8 +49,49 @@ class IdentityCache:
     ) -> None:
         self._project_roles[project] = (members, self.clock())
 
+    def get_browsable(self, username: str) -> frozenset[str] | None:
+        """Return the cached browsable projects of ``username`` or ``None``."""
+        key = username.strip().lower()
+        entry = self._browsable.get(key)
+        if entry is None:
+            return None
+        projects, ts = entry
+        if self.clock() - ts < self.ttl_seconds:
+            return projects
+        self._browsable.pop(key, None)
+        return None
+
+    def set_browsable(self, username: str, projects: frozenset[str]) -> None:
+        """Cache the browsable projects of ``username``."""
+        self._browsable[username.strip().lower()] = (projects, self.clock())
+
     def clear(self) -> None:
         self._project_roles.clear()
+        self._browsable.clear()
+
+
+def browsable_projects(
+    user_gw: JiraGateway, username: str, cache: IdentityCache
+) -> frozenset[str]:
+    """Return the project keys ``username`` can browse, cached for the TTL.
+
+    Failures from the gateway propagate and are never cached, so the caller
+    can never fall back to "all projects".
+
+    Args:
+        user_gw: Gateway authenticated with the user's own token.
+        username: Jira username (cache key).
+        cache: Identity cache.
+
+    Returns:
+        Browsable project keys.
+    """
+    cached = cache.get_browsable(username)
+    if cached is not None:
+        return cached
+    projects = frozenset(user_gw.browsable_projects())
+    cache.set_browsable(username, projects)
+    return projects
 
 
 def resolve_identity(

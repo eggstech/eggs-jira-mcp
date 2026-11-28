@@ -466,3 +466,82 @@ def test_refresh_keys_propagates_errors_and_keeps_data(cfg, cal):
     with pytest.raises(JiraError):
         store.refresh_keys(["HMKPOS-1"])
     assert store.snapshot() is before
+
+
+def _filter_fixture(cfg):
+    from mcp_atlassian.eggs.escalation import Escalation
+    from mcp_atlassian.eggs.forecast import EpicMetrics, FlowMetrics
+    from mcp_atlassian.eggs.mapping import issue_from_json
+    from mcp_atlassian.eggs.report import Snapshot
+
+    keys = ["RIV-1", "RIV-2", "CP-1", "CP-2"]
+    issues = {}
+    for k in keys:
+        proj = k.split("-")[0]
+        r = raw(k, project=proj, summary=f"title {k}", parent=f"{proj}-100")
+        r["fields"]["status"] = {
+            "name": "Dev In Progress",
+            "statusCategory": {"key": "indeterminate"},
+        }
+        r["fields"]["assignee"] = {"name": "ann" if proj == "RIV" else "cpguy"}
+        issues[k] = issue_from_json(r, cfg)
+    esc = Escalation(level=1, owner="x", since=TODAY)
+    fm = FlowMetrics(
+        key="",
+        due=None,
+        forecast_end=None,
+        slip_days=None,
+        unscheduled=0,
+        at_risk=False,
+    )
+    em = EpicMetrics(
+        key="",
+        due=None,
+        forecast_end=None,
+        slip_days=None,
+        unscheduled=0,
+        unknown_eta=False,
+        actors=[],
+    )
+    wl = [Worklog(issue_key=k, author="w", started=NOW, seconds=60) for k in keys]
+    snap = Snapshot(
+        issues=issues,
+        flags={k: frozenset({"F"}) for k in keys},
+        escalations=dict.fromkeys(keys, esc),
+        flows={k: dataclasses.replace(fm, key=k) for k in keys},
+        epics={k: dataclasses.replace(em, key=k) for k in keys},
+        not_updated=["ann", "cpguy"],
+        today=TODAY,
+        worklogs=wl,
+    )
+    return snap
+
+
+def test_filter_snapshot_drops_other_projects_everywhere(cfg, cal):
+    snap = _filter_fixture(cfg)
+    before = (dict(snap.issues), dict(snap.flags), list(snap.worklogs))
+    out = ss.filter_snapshot(snap, frozenset({"RIV"}), cfg, cal)
+    assert out is not snap
+    assert set(out.issues) == {"RIV-1", "RIV-2"}
+    for field in (out.flags, out.escalations, out.flows, out.epics):
+        assert set(field) == {"RIV-1", "RIV-2"}
+    assert {w.issue_key for w in out.worklogs} == {"RIV-1", "RIV-2"}
+    assert "CP" not in repr(out)
+    assert out.today == snap.today
+    # shared snapshot untouched
+    assert (dict(snap.issues), dict(snap.flags), list(snap.worklogs)) == before
+    assert len(snap.issues) == 4
+
+
+def test_filter_snapshot_empty_projects_returns_nothing(cfg, cal):
+    out = ss.filter_snapshot(_filter_fixture(cfg), frozenset(), cfg, cal)
+    assert not out.issues and not out.flags and not out.worklogs
+    assert out.not_updated == []
+
+
+def test_filter_snapshot_recomputes_not_updated(cfg, cal):
+    snap = _filter_fixture(cfg)
+    full = ss.filter_snapshot(snap, frozenset({"RIV", "CP"}), cfg, cal)
+    assert set(full.not_updated) == {"ann", "cpguy"}
+    out = ss.filter_snapshot(snap, frozenset({"RIV"}), cfg, cal)
+    assert out.not_updated == ["ann"]

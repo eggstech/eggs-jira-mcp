@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 from .calendar import WorkCalendar
 from .config import EggsConfig
 from .gateway import JiraGateway
+from .health import people_not_updated
 from .mapping import issue_from_json, parse_jira_dt
 from .model import Issue, Worklog
 from .report import (
@@ -102,6 +103,53 @@ def _fill_epics(issues: dict[str, Issue]) -> tuple[dict[str, Issue], set[str]]:
                 issues[key] = replace(iss, epic_key=parent.epic_key)
                 filled.add(key)
     return issues, filled
+
+
+def _worklog_project(wl: Worklog) -> str:
+    return wl.issue_key.rsplit("-", 1)[0]
+
+
+def filter_snapshot(
+    snap: Snapshot,
+    projects: frozenset[str],
+    cfg: EggsConfig,
+    cal: WorkCalendar,
+) -> Snapshot:
+    """Return a copy of ``snap`` limited to ``projects``.
+
+    The input is shared across users and threads and is never mutated. Nothing
+    keyed by an issue of another project survives; ``not_updated`` is
+    recomputed from the kept issues and worklogs so no person is revealed
+    through a project the caller cannot browse.
+
+    Args:
+        snap: Shared snapshot built with the bot token.
+        projects: Project keys the user may browse.
+        cfg: Eggs configuration (``bot_user`` is excluded from ``not_updated``).
+        cal: Working calendar.
+
+    Returns:
+        A new ``Snapshot`` containing only data of ``projects``.
+    """
+    issues = {k: i for k, i in snap.issues.items() if i.project in projects}
+    worklogs = [w for w in snap.worklogs if _worklog_project(w) in projects]
+    not_updated = [
+        u
+        for u in people_not_updated(
+            list(issues.values()), worklogs=worklogs, today=snap.today, cal=cal
+        )
+        if u != cfg.bot_user
+    ]
+    return Snapshot(
+        issues=issues,
+        flags={k: v for k, v in snap.flags.items() if k in issues},
+        escalations={k: v for k, v in snap.escalations.items() if k in issues},
+        flows={k: v for k, v in snap.flows.items() if k in issues},
+        epics={k: v for k, v in snap.epics.items() if k in issues},
+        not_updated=not_updated,
+        today=snap.today,
+        worklogs=worklogs,
+    )
 
 
 @dataclass(frozen=True)
