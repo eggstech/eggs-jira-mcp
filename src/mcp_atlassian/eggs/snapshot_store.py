@@ -149,6 +149,8 @@ class SnapshotStore:
         self._today_fn = today_fn or (lambda: datetime.now(self._tz).date())
         self._state: _State | None = None
         self._lock = threading.Lock()  # writers only
+        self._swap = threading.Lock()  # guards only the check-and-assign of _state
+        self._derive_lock = threading.Lock()  # serialises reader re-derivations
         self._full_lock = threading.Lock()  # one full load at a time
         self._overlay: dict[str, Issue | None] | None = None  # set during full load
         self._ready = threading.Event()
@@ -192,16 +194,23 @@ class SnapshotStore:
 
     # ----------------------------------------------------------------- writes
 
-    def full_load(self) -> None:
-        """Reload the whole window and swap it in; keep old data on any error."""
+    def full_load(self) -> bool:
+        """Reload the whole window and swap it in; keep old data on any error.
+
+        Returns:
+            ``False`` only when the load failed; ``True`` on success or when
+            another full load is already running.
+        """
         if not self._full_lock.acquire(blocking=False):
-            return
+            return True
         try:
             self._full_load_locked()
+            return True
         except Exception:  # noqa: BLE001
             logger.warning(
                 "Snapshot full load failed; keeping previous data", exc_info=True
             )
+            return False
         finally:
             with self._lock:
                 self._overlay = None
@@ -224,33 +233,33 @@ class SnapshotStore:
 
         Worklogs are not reloaded and the staleness clock is not advanced.
         Invalid keys are ignored; keys the search does not return are kept.
+
+        Raises:
+            Exception: Whatever the gateway raised; store data is unchanged.
         """
         wanted = sorted({k.upper() for k in keys if _KEY_RE.match(k or "")})
         if not wanted:
             return
-        try:
-            with self._lock:
-                state = self._state
-                if state is None:
-                    return
-                raw: list[dict] = []
-                for i in range(0, len(wanted), _KEY_CHUNK):
-                    chunk = wanted[i : i + _KEY_CHUNK]
-                    raw += self._gateway.search(
-                        "key in (" + ", ".join(chunk) + ")",
-                        fields=snapshot_fields(self._cfg),
-                        expand_changelog=True,
-                    )
-                self._commit_merge(
-                    state,
-                    raw,
-                    state.worklogs,
-                    state.worklog_since,
-                    refreshed=False,
-                    server_mark=state.server_mark,
+        with self._lock:
+            state = self._state
+            if state is None:
+                return
+            raw: list[dict] = []
+            for i in range(0, len(wanted), _KEY_CHUNK):
+                chunk = wanted[i : i + _KEY_CHUNK]
+                raw += self._gateway.search(
+                    "key in (" + ", ".join(chunk) + ")",
+                    fields=snapshot_fields(self._cfg),
+                    expand_changelog=True,
                 )
-        except Exception:  # noqa: BLE001
-            logger.warning("Snapshot refresh_keys failed", exc_info=True)
+            self._commit_merge(
+                state,
+                raw,
+                state.worklogs,
+                state.worklog_since,
+                refreshed=False,
+                server_mark=state.server_mark,
+            )
 
     def start(self) -> None:
         """Start the background refresh thread (idempotent)."""
@@ -285,9 +294,10 @@ class SnapshotStore:
             or self._clock() - state.full_loaded_at >= FULL_RELOAD_SECONDS
             or state.loaded_for != self._derive_key()
         ):
-            self.full_load()
-        else:
-            self.refresh_incremental()
+            if self.full_load() or state is None:
+                return
+            # Full load failed but data is held: keep it fresh incrementally.
+        self.refresh_incremental()
 
     def _derive_key(self) -> tuple[date, str]:
         return (self._today_fn(), config_fingerprint(self._cfg))
@@ -337,18 +347,20 @@ class SnapshotStore:
             issues, filled = _fill_epics(issues)
             derived = self._derive(issues, worklogs, today)
             now = self._clock()
-            self._state = _State(
-                issues=issues,
-                filled=frozenset(filled),
-                worklogs=worklogs,
-                worklog_since=wl_start,
-                derived=derived,
-                derived_for=key,
-                loaded_for=key,
-                full_loaded_at=now,
-                last_success=now,
-                server_mark=mark,
-                as_of=datetime.now(self._tz),
+            self._publish(
+                _State(
+                    issues=issues,
+                    filled=frozenset(filled),
+                    worklogs=worklogs,
+                    worklog_since=wl_start,
+                    derived=derived,
+                    derived_for=key,
+                    loaded_for=key,
+                    full_loaded_at=now,
+                    last_success=now,
+                    server_mark=mark,
+                    as_of=datetime.now(self._tz),
+                )
             )
             self._overlay = None
         self._ready.set()
@@ -425,34 +437,48 @@ class SnapshotStore:
 
         derived = self._derive(issues, worklogs, today)
         now = self._clock()
-        self._state = replace(
-            state,
-            issues=issues,
-            filled=frozenset(filled),
-            worklogs=worklogs,
-            worklog_since=wl_start,
-            derived=derived,
-            derived_for=(today, config_fingerprint(self._cfg)),
-            last_success=now if refreshed else state.last_success,
-            as_of=datetime.now(self._tz) if refreshed else state.as_of,
-            server_mark=server_mark,
+        self._publish(
+            replace(
+                state,
+                issues=issues,
+                filled=frozenset(filled),
+                worklogs=worklogs,
+                worklog_since=wl_start,
+                derived=derived,
+                derived_for=(today, config_fingerprint(self._cfg)),
+                last_success=now if refreshed else state.last_success,
+                as_of=datetime.now(self._tz) if refreshed else state.as_of,
+                server_mark=server_mark,
+            )
         )
 
+    def _publish(self, new: _State, expected: _State | None = None) -> bool:
+        """Assign ``_state``; with ``expected``, only if it is still current."""
+        with self._swap:
+            if expected is not None and self._state is not expected:
+                return False
+            self._state = new
+            return True
+
     def _rederive(self, key: tuple[date, str]) -> Snapshot | None:
-        """Re-derive from held data for a new day/config; ``None`` on failure."""
-        if not self._lock.acquire(blocking=False):
-            return None  # a writer is mid-flight; never serve a stale derivation
+        """Re-derive from held data for a new day/config; ``None`` on failure.
+
+        Needs no network, so it never waits for a writer: it derives from the
+        state it observed and publishes only if no writer replaced it meanwhile
+        (a writer's own commit already derives for the current day).
+        """
         try:
-            state = self._state
-            if state is None:
-                return None
-            if state.derived_for == key:
-                return state.derived
-            derived = self._derive(state.issues, state.worklogs, key[0])
-            self._state = replace(state, derived=derived, derived_for=key)
-            return derived
+            with self._derive_lock:
+                state = self._state
+                if state is None:
+                    return None
+                if state.derived_for == key:
+                    return state.derived
+                derived = self._derive(state.issues, state.worklogs, key[0])
+                self._publish(
+                    replace(state, derived=derived, derived_for=key), expected=state
+                )
+                return derived
         except Exception:  # noqa: BLE001
             logger.warning("Snapshot re-derive failed", exc_info=True)
             return None
-        finally:
-            self._lock.release()

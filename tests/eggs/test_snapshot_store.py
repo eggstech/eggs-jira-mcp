@@ -329,8 +329,8 @@ def test_refresh_keys_during_full_load_survives_swap(cfg, cal):
         search_filter=only_keys,
     )
     store, _, _ = make(cfg, cal, gw)
-    store.full_load()  # initial data (release set below to unblock)
-    release.set()
+    release.set()  # initial load must not block
+    store.full_load()
     release.clear()
     started.clear()
     t = threading.Thread(target=store.full_load)
@@ -411,11 +411,11 @@ def test_tick_runs_full_when_due_else_incremental(cfg, cal, monkeypatch):
     gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
     store, clock, today = make(cfg, cal, gw)
     calls: list[str] = []
-    monkeypatch.setattr(store, "full_load", lambda: calls.append("full"))
+    monkeypatch.setattr(store, "full_load", lambda: calls.append("full") or True)
     monkeypatch.setattr(store, "refresh_incremental", lambda: calls.append("inc"))
     store._tick()  # nothing loaded
     SnapshotStore.full_load(store)
-    monkeypatch.setattr(store, "full_load", lambda: calls.append("full"))
+    monkeypatch.setattr(store, "full_load", lambda: calls.append("full") or True)
     store._tick()
     clock.t += ss.FULL_RELOAD_SECONDS
     store._tick()
@@ -424,3 +424,45 @@ def test_tick_runs_full_when_due_else_incremental(cfg, cal, monkeypatch):
     store._tick()
     assert calls == ["full", "inc", "full", "full"]
     _ = timezone  # silence unused import in some linters
+
+
+def test_tick_falls_back_to_incremental_when_full_load_fails(cfg, cal):
+    gw = FakeGateway(
+        issues={"HMKPOS-1": raw("HMKPOS-1")},
+        server_now=NOW,
+        search_filter=lambda jql, i: "updated >=" not in jql or True,
+    )
+    store, clock, _ = make(cfg, cal, gw)
+    store.full_load()
+    clock.t += ss.FULL_RELOAD_SECONDS  # full reload now due
+    gw.errors_on_search = {"statusCategory": JiraError("down", status_code=503)}
+    store._tick()  # full load due and failing; incremental must still run
+    clock.t += 500
+    store._tick()
+    assert store.snapshot() is not None  # > 600 s since the full load
+
+
+def test_snapshot_rederives_on_day_change_while_writer_holds_lock(cfg, cal):
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, _, today = make(cfg, cal, gw)
+    store.full_load()
+    today[0] = TODAY + timedelta(days=1)
+    result: list = []
+    with store._lock:  # simulated in-flight incremental
+        t = threading.Thread(target=lambda: result.append(store.snapshot()))
+        t.start()
+        t.join(2)
+        assert not t.is_alive()
+    assert result[0] is not None
+    assert result[0].today == TODAY + timedelta(days=1)
+
+
+def test_refresh_keys_propagates_errors_and_keeps_data(cfg, cal):
+    gw = FakeGateway(issues={"HMKPOS-1": raw("HMKPOS-1")}, server_now=NOW)
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    before = store.snapshot()
+    gw.errors_on_search = {"key in": JiraError("down", status_code=503)}
+    with pytest.raises(JiraError):
+        store.refresh_keys(["HMKPOS-1"])
+    assert store.snapshot() is before
