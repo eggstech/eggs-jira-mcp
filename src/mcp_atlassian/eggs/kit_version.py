@@ -74,7 +74,7 @@ def clear_cache() -> None:
         _cache["value"] = None
 
 
-def update_info(current: str | None, latest: str | None) -> dict[str, str] | None:
+def update_info(current: str | None, latest: str | None) -> dict[str, str | None] | None:
     """``kit_update`` payload when ``current`` is older than ``latest``.
 
     Carries versions only; the skill holds the update command, so the server
