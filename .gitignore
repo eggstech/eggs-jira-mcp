@@ -86,3 +86,6 @@ playground/
 
 # Dev docs (local task documents)
 dev/
+
+# eggs metrics accounts file (server only)
+deploy/eggs/metrics-users

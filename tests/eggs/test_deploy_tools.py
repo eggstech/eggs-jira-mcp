@@ -262,3 +262,35 @@ class TestDeployToolFiltering:
 
         mcp_healthcheck = data["services"]["mcp"]["healthcheck"]["test"]
         assert any("http://127.0.0.1:9000/healthz" in part for part in mcp_healthcheck)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_compose_mounts_metrics_volume_and_env():
+    data = yaml.safe_load((REPO_ROOT / "deploy" / "eggs" / "docker-compose.yml").read_text())
+    mcp = data["services"]["mcp"]
+    env = mcp["environment"]
+    assert env["EGGS_METRICS"] == "on"
+    assert env["EGGS_METRICS_DB"] == "/data/metrics.db"
+    assert env["EGGS_METRICS_USERS"] == "/config/metrics-users"
+    assert "eggs-metrics:/data" in mcp["volumes"]
+    assert "eggs-metrics" in data["volumes"]
+    # the accounts file lives only on the server (override file), never committed
+    assert not any("metrics-users" in v for v in mcp["volumes"])
+    ignore = (REPO_ROOT / ".gitignore").read_text().splitlines()
+    assert "deploy/eggs/metrics-users" in ignore
+
+
+def test_dockerfile_data_dir_owned_by_runtime_user():
+    lines = [
+        ln.strip() for ln in (REPO_ROOT / "Dockerfile").read_text().splitlines()
+    ]
+    final = lines[max(i for i, ln in enumerate(lines) if ln.startswith("FROM ")) :]
+    user_idx = next(i for i, ln in enumerate(final) if ln.startswith("USER "))
+    user = final[user_idx].split()[1]
+    assert user != "root"
+    # /data must be created and chowned to that user before dropping privileges
+    # (a fresh named volume inherits the image directory's ownership).
+    prep = [ln for ln in final[:user_idx] if "/data" in ln]
+    assert any("mkdir" in ln and f"chown {user}" in ln for ln in prep)

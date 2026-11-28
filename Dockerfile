@@ -45,6 +45,8 @@ FROM python:3.13-alpine
 
 # Create a non-root user 'app'
 RUN adduser -D -h /home/app -s /bin/sh app
+# Writable data dir (eggs metrics DB); a fresh named volume inherits this ownership
+RUN mkdir -p /data && chown app:app /data
 WORKDIR /app
 USER app
 
