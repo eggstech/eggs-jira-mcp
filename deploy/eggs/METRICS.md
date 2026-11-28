@@ -14,6 +14,16 @@ Script in ra đúng một dòng dạng `username:pbkdf2_sha256$...`. Trên serve
 
 ## Mount file tài khoản (chỉ trên server)
 
+Tạo file TRƯỚC khi `up -d`. Nếu file chưa tồn tại, Docker sẽ tạo một thư mục tại `/config/metrics-users` và đăng nhập sẽ hỏng.
+
+```bash
+cd deploy/eggs
+touch metrics-users
+chmod 644 metrics-users
+```
+
+Dùng 644 (không dùng 600): container chạy bằng user `app` (không phải root) và bind mount giữ nguyên quyền của host, nên file 600 do user khác sở hữu sẽ không đọc được. File chỉ chứa hash PBKDF2, không có mật khẩu thô.
+
 Compose commit KHÔNG mount file này. Thêm vào `deploy/eggs/docker-compose.override.yml` trên server:
 
 ```yaml
@@ -29,7 +39,19 @@ Rồi áp dụng:
 docker compose -f docker-compose.yml -f docker-compose.override.yml up -d mcp
 ```
 
-Thêm/xóa tài khoản chỉ cần sửa file rồi restart `mcp` nếu trang chưa nhận.
+## Thêm / xóa tài khoản
+
+- Thêm: chỉ cần nối dòng mới, server tự nạp lại khi file đổi, không cần restart:
+
+  ```bash
+  echo 'DÒNG_TỪ_SCRIPT' >> metrics-users
+  ```
+
+- Xóa (hoặc sửa bằng vim, `sed -i`, `mv`): các cách này thay file bằng inode mới, nhưng mount một file đơn vẫn trỏ vào bản cũ nên container KHÔNG thấy thay đổi, tài khoản đã xóa vẫn đăng nhập được. Sau khi sửa file phải tạo lại container:
+
+  ```bash
+  docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --force-recreate mcp
+  ```
 
 ## Tắt metrics
 
