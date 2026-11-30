@@ -108,6 +108,15 @@ def error_text_for(
             value = data.get(name)
             if isinstance(value, str) and value.strip():
                 return redact_error(value)
+        errors = data.get("errors")
+        if isinstance(errors, list) and errors:
+            first = errors[0]
+            if isinstance(first, Mapping):
+                first = first.get("message")
+            if isinstance(first, str) and first.strip():
+                extra = len(errors) - 1
+                suffix = f" (+{extra} lỗi khác)" if extra else ""
+                return redact_error(first + suffix)
     return None
 
 

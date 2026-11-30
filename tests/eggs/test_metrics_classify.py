@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastmcp.exceptions import NotFoundError, ToolError
 from pydantic import BaseModel, ValidationError
@@ -139,3 +141,44 @@ def test_error_text_for():
 )
 def test_client_from_headers(headers, expected):
     assert client_from_headers(headers) == expected
+
+
+def test_error_text_uses_first_of_errors_list_when_no_message():
+    text = json.dumps(
+        {"ok": False, "errors": [{"code": "E1", "message": "thiếu actor"}]}
+    )
+    assert error_text_for("error", None, text) == "thiếu actor"
+
+
+def test_error_text_errors_list_appends_count_of_others():
+    text = json.dumps(
+        {"errors": [{"message": "lỗi một"}, {"message": "hai"}, {"message": "ba"}]}
+    )
+    assert error_text_for("error", None, text) == "lỗi một (+2 lỗi khác)"
+
+
+def test_error_text_errors_list_string_elements():
+    text = json.dumps({"errors": ["lỗi chuỗi", "khác"]})
+    assert error_text_for("error", None, text) == "lỗi chuỗi (+1 lỗi khác)"
+
+
+def test_error_text_message_wins_over_errors_list():
+    text = json.dumps({"message": "chính", "errors": [{"message": "phụ"}]})
+    assert error_text_for("error", None, text) == "chính"
+
+
+def test_error_text_empty_message_falls_to_errors_list():
+    text = json.dumps({"message": "  ", "errors": [{"message": "phụ"}]})
+    assert error_text_for("error", None, text) == "phụ"
+
+
+def test_error_text_errors_list_is_redacted():
+    token = "A" * 40
+    text = json.dumps({"errors": [{"message": f"token {token} sai"}]})
+    out = error_text_for("error", None, text)
+    assert token not in out
+
+
+@pytest.mark.parametrize("errors", [[], [{}], [{"message": ""}], [""], "x", None])
+def test_error_text_errors_list_without_usable_text_is_none(errors):
+    assert error_text_for("error", None, json.dumps({"errors": errors})) is None
