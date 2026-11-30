@@ -280,3 +280,72 @@ async def test_ts_is_call_start_time_not_finish():
     (row,) = rec.rows
     assert row.ts >= before
     assert row.ts <= after - timedelta(seconds=0.3)
+
+
+@pytest.mark.asyncio
+async def test_auth_error_uses_cached_username_and_adds_token_suffix():
+    rec = FakeRecorder()
+    cache = UsernameCache()
+    cache.set("pat-1", "henry")
+    calls = []
+
+    async def resolver(ctx):
+        calls.append(ctx)
+        return "other"
+
+    app, m = build(rec, resolver=resolver, username_cache=cache)
+    async with Client(app) as c:
+        with pytest.raises(ToolError):
+            await c.call_tool("pat_tool", {})
+    await drain(m)
+    (row,) = rec.rows
+    assert row.outcome == "auth_error"
+    assert row.username == "henry"
+    prefix = UsernameCache.key("pat-1")[:8]
+    assert row.error_text.endswith(f" [token #{prefix}]")
+    assert "pat-1" not in repr(row)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_auth_error_without_cache_entry_has_no_username_and_never_resolves():
+    rec = FakeRecorder()
+    calls = []
+
+    async def resolver(ctx):
+        calls.append(ctx)
+        return "henry"
+
+    app, m = build(rec, resolver=resolver)
+    async with Client(app) as c:
+        with pytest.raises(ToolError):
+            await c.call_tool("pat_tool", {})
+    await drain(m)
+    (row,) = rec.rows
+    assert row.username is None
+    assert row.error_text.endswith(f" [token #{UsernameCache.key('pat-1')[:8]}]")
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_auth_error_without_token_says_so():
+    rec = FakeRecorder()
+    app, m = build(rec, token=None)
+    async with Client(app) as c:
+        with pytest.raises(ToolError):
+            await c.call_tool("pat_tool", {})
+    await drain(m)
+    (row,) = rec.rows
+    assert row.username is None
+    assert row.error_text.endswith(" [không có token]")
+
+
+@pytest.mark.asyncio
+async def test_non_auth_errors_get_no_token_suffix():
+    rec = FakeRecorder()
+    app, m = build(rec)
+    async with Client(app) as c:
+        with pytest.raises(ToolError):
+            await c.call_tool("boom_tool", {})
+    await drain(m)
+    assert rec.rows[0].error_text == "RuntimeError"

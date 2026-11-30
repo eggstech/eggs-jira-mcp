@@ -297,7 +297,19 @@ class MetricsMiddleware(Middleware):
 
     def _finish(self, base: dict[str, Any], token: str | None, ctx: Any) -> None:
         try:
-            if token is None or base["outcome"] == "auth_error":
+            if base["outcome"] == "auth_error":
+                # Never call Jira here: use only what is already cached.
+                if token is None:
+                    suffix = " [không có token]"
+                    cached_name = None
+                else:
+                    suffix = f" [token #{UsernameCache.key(token)[:8]}]"
+                    cached_name = self._cache.get(token)
+                text = (base.get("error_text") or "") + suffix
+                base = {**base, "error_text": text.lstrip()}
+                self._enqueue(self._with_user(base, cached_name))
+                return
+            if token is None:
                 self._enqueue(self._with_user(base, None))
                 return
             cached = self._cache.get(token)
