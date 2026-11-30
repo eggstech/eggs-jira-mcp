@@ -55,6 +55,7 @@ UPDATED_OVERLAP = timedelta(minutes=2)
 
 _KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-\d+$")
 _KEY_CHUNK = 100
+_MAX_ONE_BY_ONE = 20  # keys retried individually per refresh_keys call
 _WORKLOG_WORKING_DAYS = 10
 _DONE_KEEP_DAYS = 7
 
@@ -211,6 +212,19 @@ class _State:
     last_success: float  # clock() of the last successful full/incremental
     server_mark: datetime  # Jira server time at start of last good cycle
     as_of: datetime
+
+
+def _is_bad_key_error(err: BaseException) -> bool:
+    """True for a client error meaning a key in the search is unusable."""
+    status = getattr(err, "status_code", None)
+    if status is None:
+        response = getattr(err, "response", None)
+        status = getattr(response, "status_code", None)
+    if status in (400, 404):
+        return True
+    if status is None:
+        return "does not exist" in str(err).lower()
+    return False
 
 
 class SnapshotStore:
@@ -375,13 +389,16 @@ class SnapshotStore:
             if state is None:
                 return
             raw: list[dict] = []
+            retry_budget = _MAX_ONE_BY_ONE
             for i in range(0, len(wanted), _KEY_CHUNK):
                 chunk = wanted[i : i + _KEY_CHUNK]
-                raw += self._gateway.search(
-                    "key in (" + ", ".join(chunk) + ")",
-                    fields=snapshot_fields(self._cfg),
-                    expand_changelog=True,
-                )
+                try:
+                    raw += self._search_keys(chunk)
+                except Exception as err:
+                    if not _is_bad_key_error(err) or len(chunk) > retry_budget:
+                        raise
+                    retry_budget -= len(chunk)
+                    raw += self._search_keys_one_by_one(chunk)
             self._commit_merge(
                 state,
                 raw,
@@ -390,6 +407,28 @@ class SnapshotStore:
                 refreshed=False,
                 server_mark=state.server_mark,
             )
+
+    def _search_keys(self, keys: list[str]) -> list[dict]:
+        return self._gateway.search(
+            "key in (" + ", ".join(keys) + ")",
+            fields=snapshot_fields(self._cfg),
+            expand_changelog=True,
+        )
+
+    def _search_keys_one_by_one(self, keys: list[str]) -> list[dict]:
+        """Retry a failed chunk key by key, skipping keys Jira says are bad.
+
+        Any other error (auth, 5xx, network) still raises.
+        """
+        raw: list[dict] = []
+        for key in keys:
+            try:
+                raw += self._search_keys([key])
+            except Exception as err:
+                if not _is_bad_key_error(err):
+                    raise
+                logger.warning("Skipping bad issue key in refresh: %s", key)
+        return raw
 
     def start(self) -> None:
         """Start the background refresh thread (idempotent)."""

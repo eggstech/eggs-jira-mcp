@@ -700,3 +700,115 @@ def test_ensure_config_change_triggers_background_reload(cfg, cal, monkeypatch):
     store.stop()
     assert store.snapshot() is not None
     assert store._state.loaded_for[1] == config_fingerprint(new_cfg)
+
+
+def _bad_key_store(cfg, cal, keys, errors):
+    gw = FakeGateway(
+        issues={k: raw(k) for k in keys},
+        server_now=NOW,
+        search_filter=only_keys,
+    )
+    store, clock, _ = make(cfg, cal, gw)
+    store.full_load()
+    gw.errors_on_search = errors
+    return store, gw
+
+
+def test_refresh_keys_skips_bad_key_and_merges_the_rest(cfg, cal, caplog):
+    store, gw = _bad_key_store(
+        cfg,
+        cal,
+        ["HMKPOS-1", "HMKPOS-2"],
+        {
+            "ROCKY-9": JiraError(
+                "An issue with key 'ROCKY-9' does not exist", status_code=400
+            )
+        },
+    )
+    gw.issues["HMKPOS-1"] = raw("HMKPOS-1", status="Dev In Progress")
+    gw.issues["HMKPOS-2"] = raw("HMKPOS-2", status="Dev In Progress")
+    with caplog.at_level("WARNING"):
+        store.refresh_keys(["HMKPOS-1", "ROCKY-9", "HMKPOS-2"])
+    issues = store.snapshot().issues
+    assert issues["HMKPOS-1"].status == "in_progress"
+    assert issues["HMKPOS-2"].status == "in_progress"
+    skipped = [r for r in caplog.records if "ROCKY-9" in r.getMessage()]
+    assert skipped and all(r.levelname == "WARNING" for r in skipped)
+    assert all(r.exc_info is None for r in skipped)
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        JiraError("bad", status_code=400),
+        JiraError("not found", status_code=404),
+        JiraError("An issue with key 'ROCKY-9' does not exist"),
+    ],
+)
+def test_refresh_keys_bad_key_error_kinds(cfg, cal, err):
+    store, gw = _bad_key_store(cfg, cal, ["HMKPOS-1"], {"ROCKY-9": err})
+    gw.issues["HMKPOS-1"] = raw("HMKPOS-1", status="Dev In Progress")
+    store.refresh_keys(["ROCKY-9", "HMKPOS-1"])
+    assert store.snapshot().issues["HMKPOS-1"].status == "in_progress"
+
+
+@pytest.mark.parametrize("status", [401, 403, 500, 503])
+def test_refresh_keys_other_errors_still_raise_without_retry(cfg, cal, status):
+    store, gw = _bad_key_store(
+        cfg, cal, ["HMKPOS-1"], {"key in": JiraError("x", status_code=status)}
+    )
+    n = len(gw.jql_queries)
+    with pytest.raises(JiraError):
+        store.refresh_keys(["HMKPOS-1", "ROCKY-9"])
+    assert len(gw.jql_queries) == n + 1
+
+
+def test_refresh_keys_network_error_raises(cfg, cal):
+    store, gw = _bad_key_store(
+        cfg, cal, ["HMKPOS-1"], {"key in": ConnectionError("down")}
+    )
+    with pytest.raises(ConnectionError):
+        store.refresh_keys(["HMKPOS-1"])
+
+
+def test_refresh_keys_retry_hits_other_error_raises(cfg, cal):
+    class Flaky(FakeGateway):
+        def search(self, jql, fields, *a, **k):
+            if jql.count(",") >= 1:
+                raise JiraError("bad", status_code=400)
+            if "HMKPOS-2" in jql:
+                raise JiraError("down", status_code=503)
+            return super().search(jql, fields, *a, **k)
+
+    gw = Flaky(
+        issues={"HMKPOS-1": raw("HMKPOS-1"), "HMKPOS-2": raw("HMKPOS-2")},
+        server_now=NOW,
+        search_filter=only_keys,
+    )
+    store, _, _ = make(cfg, cal, gw)
+    store.full_load()
+    with pytest.raises(JiraError, match="down"):
+        store.refresh_keys(["HMKPOS-1", "HMKPOS-2"])
+
+
+def test_refresh_keys_one_by_one_retry_capped_at_20(cfg, cal):
+    keys = [f"HMKPOS-{i}" for i in range(1, 22)]  # 21 keys
+    store, gw = _bad_key_store(
+        cfg, cal, keys, {"key in": JiraError("bad key", status_code=400)}
+    )
+    n = len(gw.jql_queries)
+    with pytest.raises(JiraError, match="bad key"):
+        store.refresh_keys(keys)
+    assert len(gw.jql_queries) == n + 1  # no one-by-one retry beyond the cap
+
+
+def test_refresh_keys_retry_budget_is_per_call_across_chunks(cfg, cal, monkeypatch):
+    monkeypatch.setattr(ss, "_KEY_CHUNK", 15)
+    keys = [f"HMKPOS-{i}" for i in range(1, 31)]  # 2 chunks of 15
+    store, gw = _bad_key_store(
+        cfg, cal, keys, {"HMKPOS-1,": JiraError("bad", status_code=400)}
+    )
+    # first chunk fails (15 retries ok), second chunk fails too -> over 20 total
+    gw.errors_on_search = {"key in": JiraError("bad", status_code=400)}
+    with pytest.raises(JiraError):
+        store.refresh_keys(keys)
