@@ -9,7 +9,7 @@ import logging
 import os
 import re
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import date, datetime, timedelta
 from functools import wraps
 from typing import Annotated, Any, Literal
@@ -39,6 +39,7 @@ from mcp_atlassian.eggs.calendar import WorkCalendar
 from mcp_atlassian.eggs.config import EggsConfig, load_config
 from mcp_atlassian.eggs.gateway import JiraError, JiraGateway
 from mcp_atlassian.eggs.gateway_atlassian import AtlassianGateway, _handle_http_error
+from mcp_atlassian.eggs.gateway_recording import RecordingGateway
 from mcp_atlassian.eggs.identity import (
     Identity,
     IdentityCache,
@@ -47,7 +48,7 @@ from mcp_atlassian.eggs.identity import (
 )
 from mcp_atlassian.eggs.kit_version import latest_version as latest_kit_version
 from mcp_atlassian.eggs.kit_version import update_info as kit_update_info
-from mcp_atlassian.eggs.links import enrich_result, find_issue_keys
+from mcp_atlassian.eggs.links import enrich_result
 from mcp_atlassian.eggs.plan import PlanError, dump_plan, parse_plan
 from mcp_atlassian.eggs.plan_apply import apply_plan, export_epic
 from mcp_atlassian.eggs.plan_validate import load_plan_context, validate_plan
@@ -317,7 +318,7 @@ async def get_user_gateway(ctx: Context, *, write: bool = False) -> JiraGateway:
 
     cfg = await asyncio.to_thread(load_config)
     fetcher = await get_jira_fetcher(ctx)
-    return AtlassianGateway(fetcher.jira, cfg=cfg)
+    return RecordingGateway(AtlassianGateway(fetcher.jira, cfg=cfg))
 
 
 def eggs_check_write_access(func: Any) -> Any:
@@ -642,16 +643,13 @@ def _snapshot_for(
 _NEXT_UNAVAILABLE_HINT = "Gõ /eggs để xem việc tiếp theo."
 
 
-def _touched_keys(res: ActionResult, cfg: EggsConfig) -> list[str]:
-    """Issue keys of configured projects named anywhere in a write result.
-
-    Uses the same scan as the ``issue_links`` map the tool wrapper adds, so the
-    bulk tools (plan_apply, migrate_epic, end_day, release, uat) are covered by
-    whatever keys they report in ``message`` and ``changes``.
-    """
-    text = json.dumps(action_result_to_dict(res), ensure_ascii=False)
-    keys: list[str] = find_issue_keys(text, list(cfg.projects))
-    return keys
+def _recorded_keys(*gateways: Any) -> list[str]:
+    """Union of the issue keys the given recording gateways saw written."""
+    keys: dict[str, None] = {}
+    for gw in gateways:
+        if isinstance(gw, RecordingGateway):
+            keys.update(dict.fromkeys(gw.touched_keys()))
+    return list(keys)
 
 
 def _get_next_agenda_item(
@@ -660,10 +658,13 @@ def _get_next_agenda_item(
     cfg: EggsConfig,
     cal: WorkCalendar,
     now: datetime,
-    res: ActionResult,
+    *,
+    extra_gateways: Sequence[Any] = (),
 ) -> AgendaItem | None:
     """Refresh what a write touched in the shared store and return the top item.
 
+    The touched keys are the ones the recording gateways saw written (the
+    user's plus ``extra_gateways``), never keys guessed from result text.
     Never scans Jira: raises when the store is missing or unusable.
     """
     store = get_snapshot_store(cfg, cal)
@@ -672,7 +673,7 @@ def _get_next_agenda_item(
     store.ensure_config(cfg, cal)
     username = _username_of(user_gateway)
     browsable = browsable_projects(user_gateway, username, _identity_cache)
-    keys = _touched_keys(res, cfg)
+    keys = _recorded_keys(user_gateway, *extra_gateways)
     before = store.snapshot()
     touched: dict[str, None] = dict.fromkeys(keys)
     if before is not None:
@@ -708,10 +709,14 @@ def _attach_next_agenda_item(
     cfg: EggsConfig,
     cal: WorkCalendar,
     now: datetime,
+    *,
+    extra_gateways: Sequence[Any] = (),
 ) -> ActionResult:
     """Attach the next agenda item from the store; never full-scans after a write."""
     try:
-        next_it = _get_next_agenda_item(user_gateway, identity, cfg, cal, now, res)
+        next_it = _get_next_agenda_item(
+            user_gateway, identity, cfg, cal, now, extra_gateways=extra_gateways
+        )
     except Exception as e:  # noqa: BLE001 - the write already succeeded
         logger.warning("Could not compute next agenda item: %s", e)
         message = (
@@ -2882,7 +2887,9 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
         )
 
         cal = WorkCalendar(cfg.holidays)
-        actions = Actions(user_gw, cfg, cal, bot_gateway=roles_gw)
+        # The roles reader is a shared singleton: record on a per-request wrapper.
+        bot_gw = RecordingGateway(roles_gw)
+        actions = Actions(user_gw, cfg, cal, bot_gateway=bot_gw)
         creator_roles = ident.roles.get(project.upper(), set())
         res = await asyncio.to_thread(
             actions.create_component,
@@ -2893,13 +2900,20 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
             creator=ident.username,
             creator_roles=creator_roles,
             is_lead=ident.is_lead,
-            bot_gateway=roles_gw,
+            bot_gateway=bot_gw,
             dry_run=dry_run,
         )
         if res.ok and not dry_run:
             now = datetime.now(ZoneInfo(cfg.timezone))
             res = await asyncio.to_thread(
-                _attach_next_agenda_item, res, user_gw, ident, cfg, cal, now
+                _attach_next_agenda_item,
+                res,
+                user_gw,
+                ident,
+                cfg,
+                cal,
+                now,
+                extra_gateways=(bot_gw,),
             )
         return json.dumps(action_result_to_dict(res), indent=2, ensure_ascii=False)
 

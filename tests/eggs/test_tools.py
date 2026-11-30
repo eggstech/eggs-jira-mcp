@@ -1165,6 +1165,10 @@ class TestEggsToolBehavior:
         ):
             gw = await get_user_gateway(mock_ctx_with_token, write=True)
             assert gw is not None
+            from mcp_atlassian.eggs.gateway_recording import RecordingGateway
+
+            assert isinstance(gw, RecordingGateway)
+            assert gw.touched_keys() == []
 
     def test_attach_next_agenda_item_failure_adds_hint_without_scanning(
         self, cfg: EggsConfig
@@ -2591,7 +2595,6 @@ class TestStoreConfigAndBotToken:
     @pytest.mark.asyncio
     async def test_next_after_write_passes_fresh_config_to_store(self, cfg: EggsConfig):
         from mcp_atlassian.eggs import tools
-        from mcp_atlassian.eggs.actions import ActionResult
         from mcp_atlassian.eggs.identity import Identity
 
         store = _store_from(FakeGateway(user="eggsbot"), cfg)
@@ -2605,7 +2608,6 @@ class TestStoreConfigAndBotToken:
                 _store_cfg(cfg),
                 cal,
                 datetime.now(TZ),
-                ActionResult(ok=True, message="ok", changes=[], next_actions=[]),
             )
         assert len(store.configs) == 1
 
@@ -2803,18 +2805,37 @@ def _hierarchy_issues() -> dict[str, dict]:
 
 
 async def _finish_with_store(
-    cfg: EggsConfig, user: FakeGateway, store: Any, key: str = "RFID-12"
+    cfg: EggsConfig,
+    user: FakeGateway,
+    store: Any,
+    key: str = "RFID-12",
+    *,
+    message: str | None = None,
+    write: bool = True,
 ) -> dict:
+    """Run eggs_finish with a patched action that writes ``key`` via the gateway."""
+    from mcp_atlassian.eggs.gateway_recording import RecordingGateway
+
+    rec = RecordingGateway(user)
     ok = ActionResult(
-        ok=True, message=f"Đã hoàn thành {key}.", changes=[], next_actions=[]
+        ok=True,
+        message=message or f"Đã hoàn thành {key}.",
+        changes=[],
+        next_actions=[],
     )
-    with patch("mcp_atlassian.eggs.tools.Actions.finish", return_value=ok):
+
+    def fake_finish(*_a: Any, **_k: Any) -> ActionResult:
+        if write:
+            rec.add_comment(key, "done")
+        return ok
+
+    with patch("mcp_atlassian.eggs.tools.Actions.finish", side_effect=fake_finish):
         return json.loads(
             await _call_tool(
                 cfg,
                 "eggs_finish",
                 {"key": key, "dry_run": False},
-                user=user,
+                user=rec,
                 store=store,
                 agenda=_items(1),
             )
@@ -2837,6 +2858,71 @@ class TestWriteNextFromStore:
         assert set(store.refreshed[0]) == {"RFID-12", "RFID-11", "RFID-10"}
         assert data["next"]["key"] == "RFID-1"
         assert _HINT not in data["message"]
+
+    @pytest.mark.asyncio
+    async def test_write_next_ignores_key_like_text_in_result(self, cfg: EggsConfig):
+        cfg = dataclasses.replace(
+            cfg, fields={**cfg.fields, "epic_link": "customfield_epic_link"}
+        )
+        issues = _hierarchy_issues()
+        user = FakeGateway(user="dev1", browsable=["RFID", "CP"], issues=issues)
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+
+        data = await _finish_with_store(
+            cfg,
+            user,
+            store,
+            message="Đã hoàn thành RFID-12, bằng chứng ROCKY-20261130032519 RFID-99.",
+        )
+
+        assert len(store.refreshed) == 1
+        assert set(store.refreshed[0]) == {"RFID-12", "RFID-11", "RFID-10"}
+        assert data["next"]["key"] == "RFID-1"
+
+    @pytest.mark.asyncio
+    async def test_write_next_without_recorded_write_refreshes_nothing(
+        self, cfg: EggsConfig
+    ):
+        issues = _hierarchy_issues()
+        user = FakeGateway(user="dev1", browsable=["RFID", "CP"], issues=issues)
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+
+        data = await _finish_with_store(cfg, user, store, write=False)
+
+        assert store.refreshed == []
+        assert data["ok"] is True
+
+    def test_next_item_unions_keys_from_extra_gateways(self, cfg: EggsConfig):
+        from mcp_atlassian.eggs import tools
+        from mcp_atlassian.eggs.gateway_recording import RecordingGateway
+        from mcp_atlassian.eggs.identity import Identity
+
+        issues = _hierarchy_issues()
+        user = FakeGateway(user="dev1", browsable=["RFID"], issues=issues)
+        store = _store_from(FakeGateway(user="eggsbot", issues=issues), cfg)
+        rec_user = RecordingGateway(user)
+        rec_bot = RecordingGateway(FakeGateway(user="eggsbot"))
+        rec_user.add_comment("rfid-11", "x")
+        rec_bot.add_comment("RFID-12", "x")
+        rec_bot.add_comment("rfid-11", "x")
+        ident = Identity(username="dev1", display_name="d", roles={}, is_lead=False)
+        with (
+            patch.object(tools, "get_snapshot_store", return_value=store),
+            patch.object(tools, "build_agenda", return_value=[]),
+        ):
+            tools._get_next_agenda_item(
+                rec_user,
+                ident,
+                _store_cfg(cfg),
+                WorkCalendar(cfg.holidays),
+                datetime.now(TZ),
+                extra_gateways=(rec_bot,),
+            )
+        assert len(store.refreshed) == 1
+        assert store.refreshed[0][:2] == [
+            "RFID-11",
+            "RFID-12",
+        ]  # union, first-seen order
 
     @pytest.mark.asyncio
     async def test_write_next_omitted_when_store_unusable(self, cfg: EggsConfig):
