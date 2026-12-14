@@ -29,6 +29,7 @@ class AgendaItem:
     title: str
     say: str
     actions: list[SuggestedAction]
+    jira_priority: str | None = None
 
 
 @dataclass(frozen=True)
@@ -865,6 +866,7 @@ def build_agenda(
                     priority=1,
                     key=key,
                     project=issue.project,
+                    jira_priority=issue.priority,
                     title=title,
                     say=say,
                     actions=actions,
@@ -904,6 +906,7 @@ def build_agenda(
                         priority=2,
                         key=key,
                         project=issue.project,
+                        jira_priority=issue.priority,
                         title=title,
                         say=say,
                         actions=actions,
@@ -946,6 +949,7 @@ def build_agenda(
                     priority=3,
                     key=key,
                     project=issue.project,
+                    jira_priority=issue.priority,
                     title=title,
                     say=say,
                     actions=actions,
@@ -998,6 +1002,7 @@ def build_agenda(
                         priority=4,
                         key=key,
                         project=issue.project,
+                        jira_priority=issue.priority,
                         title=title,
                         say=say,
                         actions=[],
@@ -1025,6 +1030,7 @@ def build_agenda(
                     priority=4,
                     key=key,
                     project=issue.project,
+                    jira_priority=issue.priority,
                     title=title,
                     say=say,
                     actions=actions,
@@ -1075,6 +1081,7 @@ def build_agenda(
                             priority=5,
                             key=epic_key,
                             project=epic_issue.project,
+                            jira_priority=epic_issue.priority,
                             title=title,
                             say=say,
                             actions=actions,
@@ -1109,6 +1116,7 @@ def build_agenda(
                                 priority=5,
                                 key=key,
                                 project=story.project,
+                                jira_priority=story.priority,
                                 title=title,
                                 say=say,
                                 actions=[],
@@ -1250,6 +1258,7 @@ def build_agenda(
                     priority=7,
                     key=key,
                     project=issue.project,
+                    jira_priority=issue.priority,
                     title=title,
                     say=say,
                     actions=actions,
@@ -1294,6 +1303,7 @@ def build_agenda(
                 priority=6,
                 key=parent_key,
                 project=parent.project,
+                jira_priority=parent.priority,
                 title=(
                     f"[{parent_key}] {len(children)} Dev Task chưa theo QC Owner "
                     f"{parent.qc_owner}"

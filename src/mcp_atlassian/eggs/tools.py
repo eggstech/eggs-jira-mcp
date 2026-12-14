@@ -484,7 +484,7 @@ def identity_to_dict(ident: Identity) -> dict[str, Any]:
 
 
 def agenda_item_to_dict(it: AgendaItem) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "priority": it.priority,
         "key": it.key,
         "project": it.project,
@@ -499,6 +499,9 @@ def agenda_item_to_dict(it: AgendaItem) -> dict[str, Any]:
             for a in it.actions
         ],
     }
+    if it.jira_priority is not None:
+        out["jira_priority"] = it.jira_priority
+    return out
 
 
 def intent_to_dict(intent: Intent) -> dict[str, Any]:

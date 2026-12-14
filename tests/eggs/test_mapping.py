@@ -795,3 +795,28 @@ def test_story_lists_dev_task_subtasks_except_cancelled(base_config):
     }
     issue = issue_from_json(raw, base_config)
     assert issue.dev_task_keys == ("HMKPOS-11",)
+
+
+def _priority_raw(extra):
+    return {
+        "id": "10011",
+        "key": "HMKLOYAL-101",
+        "fields": {
+            "summary": "Story",
+            "project": {"key": "HMKLOYAL"},
+            "issuetype": {"name": "Story", "subtask": False},
+            "status": {"name": "Ready For Dev"},
+            **extra,
+        },
+    }
+
+
+def test_issue_priority_mapped_from_fields(base_config):
+    raw = _priority_raw({"priority": {"name": "High"}})
+    assert issue_from_json(raw, base_config).priority == "High"
+
+
+def test_issue_priority_missing_is_none(base_config):
+    assert issue_from_json(_priority_raw({}), base_config).priority is None
+    raw = _priority_raw({"priority": None})
+    assert issue_from_json(raw, base_config).priority is None

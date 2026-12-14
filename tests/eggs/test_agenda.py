@@ -22,6 +22,7 @@ from mcp_atlassian.eggs.forecast import ActorRow, EpicMetrics
 from mcp_atlassian.eggs.identity import Identity
 from mcp_atlassian.eggs.model import Issue, Worklog
 from mcp_atlassian.eggs.report import Snapshot
+from mcp_atlassian.eggs.tools import agenda_item_to_dict
 
 
 def _make_issue(
@@ -40,6 +41,7 @@ def _make_issue(
     actor_code: str | None = None,
     part: str | None = None,
     estimate_seconds: int | None = None,
+    priority: str | None = None,
     *,
     blocked: bool = False,
 ) -> Issue:
@@ -76,6 +78,7 @@ def _make_issue(
         escalation_level=0,
         escalation_owner=None,
         frozen=False,
+        priority=priority,
     )
 
 
@@ -1951,3 +1954,35 @@ def test_work_in_progress_sorts_before_work_to_start(cfg, cal):
     now = datetime(2026, 11, 10, 10, 0, tzinfo=ZoneInfo("Asia/Ho_Chi_Minh"))
     keys = [it.key for it in build_agenda(snap, dev, cfg, now, cal)]
     assert keys.index("RFID-30") < keys.index("RFID-2")
+
+
+def _single_item(cfg, cal, priority):
+    identity = Identity(
+        username="alice",
+        display_name="Alice",
+        roles={"RFID": {"dev"}},
+        is_lead=False,
+    )
+    now = datetime(2026, 11, 9, 10, 0, tzinfo=ZoneInfo("Asia/Ho_Chi_Minh"))
+    iss = _make_issue("RFID-9", status="in_progress", priority=priority)
+    snapshot = Snapshot(
+        issues={iss.key: iss},
+        flags={},
+        escalations={},
+        flows={},
+        epics={},
+        not_updated=[],
+        today=date(2026, 11, 9),
+    )
+    (item,) = build_agenda(snapshot, identity, cfg, now, cal)
+    return item
+
+
+def test_agenda_item_carries_jira_priority(cfg, cal):
+    d = agenda_item_to_dict(_single_item(cfg, cal, "Highest"))
+    assert d["jira_priority"] == "Highest"
+    assert isinstance(d["priority"], int)
+
+
+def test_agenda_item_omits_jira_priority_when_unknown(cfg, cal):
+    assert "jira_priority" not in agenda_item_to_dict(_single_item(cfg, cal, None))

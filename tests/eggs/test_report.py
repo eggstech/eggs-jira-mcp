@@ -6,6 +6,7 @@ import pytest
 
 from mcp_atlassian.eggs.calendar import WorkCalendar
 from mcp_atlassian.eggs.config import EggsConfig, ProjectConfig, Thresholds
+from mcp_atlassian.eggs.escalation import Escalation
 from mcp_atlassian.eggs.forecast import ActorRow, EpicMetrics
 from mcp_atlassian.eggs.model import Issue, Worklog
 from mcp_atlassian.eggs.report import (
@@ -13,6 +14,7 @@ from mcp_atlassian.eggs.report import (
     build_snapshot,
     derive_snapshot,
     issues_from_search,
+    priority_tag,
     render_my_day,
     render_pending_approvals,
     render_report,
@@ -50,6 +52,7 @@ def _make_issue(
     qc_owner=None,
     part=None,
     parent_type=None,
+    priority=None,
 ) -> Issue:
     project = key.split("-")[0]
     return Issue(
@@ -85,6 +88,7 @@ def _make_issue(
         frozen=False,
         labels=tuple(labels),
         resolution=resolution,
+        priority=priority,
     )
 
 
@@ -1151,3 +1155,48 @@ def test_snapshot_fields_include_resolutiondate(cfg):
     fields = snapshot_fields(cfg)
     assert "resolutiondate" in fields
     assert len(fields) == len(set(fields))
+
+
+def _priority_snapshot(priority):
+    story = _make_issue(
+        key="HMKPOS-5",
+        issue_type="story",
+        summary="Login",
+        priority=priority,
+        reschedule_requester="dev.b",
+    )
+    return Snapshot(
+        issues={story.key: story},
+        flags={story.key: frozenset({"APPROVAL_PENDING"})},
+        escalations={
+            story.key: Escalation(level=2, owner="lead.a", since=date(2026, 11, 17))
+        },
+        flows={},
+        epics={},
+        not_updated=[],
+        today=TODAY,
+    )
+
+
+def test_snapshot_fields_include_priority(cfg):
+    assert "priority" in snapshot_fields(cfg)
+
+
+def test_priority_tag():
+    assert priority_tag(_make_issue(priority="High")) == " [Ưu tiên: High]"
+    assert priority_tag(_make_issue(priority=None)) == ""
+    assert priority_tag(None) == ""
+    assert priority_tag(_make_issue(issue_type="epic", priority="High")) == ""
+
+
+def test_daily_report_lines_show_priority(cfg):
+    assert "| Login [Ưu tiên: High]" in render_report(_priority_snapshot("High"), cfg)
+
+
+def test_daily_report_no_tag_without_priority(cfg):
+    assert "Ưu tiên" not in render_report(_priority_snapshot(None), cfg)
+
+
+def test_pending_approvals_lines_show_priority(cfg):
+    out = render_pending_approvals(_priority_snapshot("Low"), "lead", cfg)
+    assert "[Ưu tiên: Low]" in out

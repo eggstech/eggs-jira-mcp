@@ -51,6 +51,13 @@ def snapshot_jql(cfg: EggsConfig) -> str:
     return "statusCategory != Done OR resolved >= -7d"
 
 
+def priority_tag(iss: Issue | None) -> str:
+    """Return ' [Ưu tiên: X]' for a non-epic issue with a Jira priority, else ''."""
+    if iss is None or not iss.priority or iss.type == "epic":
+        return ""
+    return f" [Ưu tiên: {iss.priority}]"
+
+
 def snapshot_fields(cfg: EggsConfig) -> list[str]:
     """Return the Jira fields needed to build a snapshot.
 
@@ -64,6 +71,7 @@ def snapshot_fields(cfg: EggsConfig) -> list[str]:
         dict.fromkeys(
             [
                 "summary",
+                "priority",
                 "project",
                 "issuetype",
                 "status",
@@ -288,7 +296,10 @@ def render_report(
                 item_flags = ", ".join(sorted(snapshot.flags.get(key, [])))
                 owner_str = f" - {esc.owner}" if esc.owner else ""
                 url = f"{base_url}/browse/{key}"
-                s1_lines.append(f"- {url} | {iss.summary} ({item_flags}){owner_str}")
+                s1_lines.append(
+                    f"- {url} | {iss.summary}{priority_tag(iss)} "
+                    f"({item_flags}){owner_str}"
+                )
     s1 = _render_section("🔴 Leo thang", s1_lines, max_lines)
     if s1:
         sections.append(s1)
@@ -361,7 +372,9 @@ def render_report(
                 if iss.reschedule_requester
                 else ""
             )
-            s3_lines.append(f"- {base_url}/browse/{key} | {iss.summary}{req_str}")
+            s3_lines.append(
+                f"- {base_url}/browse/{key} | {iss.summary}{priority_tag(iss)}{req_str}"
+            )
     s3 = _render_section("🟡 Chờ duyệt dời lịch", s3_lines, max_lines)
     if s3:
         sections.append(s3)
@@ -375,7 +388,9 @@ def render_report(
             continue
         if "BLOCKED" in snapshot.flags.get(key, frozenset()) or iss.blocked:
             by_str = f" (Lý do: {iss.blocked_by})" if iss.blocked_by else ""
-            s4_lines.append(f"- {base_url}/browse/{key} | {iss.summary}{by_str}")
+            s4_lines.append(
+                f"- {base_url}/browse/{key} | {iss.summary}{priority_tag(iss)}{by_str}"
+            )
     s4 = _render_section("⛔ Đang block", s4_lines, max_lines)
     if s4:
         sections.append(s4)
@@ -539,7 +554,10 @@ def render_my_day(snapshot: Snapshot, user: str, cfg: EggsConfig) -> str:
             )
             end_str = f" (Hạn: {iss.planned_end})" if iss.planned_end else ""
             url = f"{base_url}/browse/{iss.key}"
-            lines.append(f"- {url} | {iss.summary} [{iss.status}]{end_str}{flags_str}")
+            lines.append(
+                f"- {url} | {iss.summary}{priority_tag(iss)} [{iss.status}]"
+                f"{end_str}{flags_str}"
+            )
     else:
         lines.append("Không có công việc cần làm.")
 
@@ -554,7 +572,10 @@ def render_my_day(snapshot: Snapshot, user: str, cfg: EggsConfig) -> str:
     if qc_stories:
         lines.append("\nLuồng QC đang chờ:")
         for s in qc_stories:
-            lines.append(f"- {base_url}/browse/{s.key} | {s.summary} [{s.status}]")
+            lines.append(
+                f"- {base_url}/browse/{s.key} | {s.summary}{priority_tag(s)} "
+                f"[{s.status}]"
+            )
 
     # Approvals waiting
     pending_approvals = [
@@ -568,7 +589,9 @@ def render_my_day(snapshot: Snapshot, user: str, cfg: EggsConfig) -> str:
         for iss in pending_approvals:
             url = f"{base_url}/browse/{iss.key}"
             req = iss.reschedule_requester
-            lines.append(f"- {url} | {iss.summary} (Người yêu cầu: {req})")
+            lines.append(
+                f"- {url} | {iss.summary}{priority_tag(iss)} (Người yêu cầu: {req})"
+            )
 
     return "\n".join(lines)
 
@@ -595,7 +618,10 @@ def render_pending_approvals(snapshot: Snapshot, user: str, cfg: EggsConfig) -> 
             else ""
         )
         end_str = f" -> Đề xuất: {iss.proposed_end}" if iss.proposed_end else ""
-        lines.append(f"- {base_url}/browse/{iss.key} | {iss.summary}{end_str}{req_str}")
+        lines.append(
+            f"- {base_url}/browse/{iss.key} | {iss.summary}{priority_tag(iss)}"
+            f"{end_str}{req_str}"
+        )
 
     return "\n".join(lines)
 

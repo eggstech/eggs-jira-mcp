@@ -337,6 +337,7 @@ def issue_from_json(raw: dict, cfg: EggsConfig) -> Issue:
         forecast_end=forecast_end,
         slip_days=slip_days,
         unscheduled_count=unscheduled_count,
+        priority=_parse_option(fields.get("priority")),
     )
 
 

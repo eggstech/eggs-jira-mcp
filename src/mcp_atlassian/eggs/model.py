@@ -51,6 +51,8 @@ class Issue:
     qc_owner_key: str | None = None
     # User keys that held QC Owner before (from the changelog), oldest first.
     qc_owner_history: tuple[str, ...] = ()
+    # Jira priority name (e.g. "High"), None when the field is absent.
+    priority: str | None = None
 
     def held_qc_before(self, other: Issue) -> bool:
         """True if other's QC Owner is someone who held this issue's QC Owner before."""
