@@ -592,3 +592,62 @@ def test_status_with_no_ba_step_says_so(base_cfg, cal):
     assert res.ok is False
     assert res.message.endswith("không có bước BA nào áp dụng ở trạng thái này.")
     assert "bước tiếp là" not in res.message
+
+
+def _gap_actions(res):
+    return {a.tool: a for a in (res.actions or [])}
+
+
+def test_actions_analysis_done_qc_owner_gap(base_cfg, cal):
+    gw = FakeGateway(
+        issues={"RFID-1": _make_story(qc_owner=None)},
+        default_transitions=["Analysis Done"],
+    )
+    res = Actions(gw, base_cfg, cal).story_step(
+        key="RFID-1", step="analysis_done", identity=BA
+    )
+    assert res.ok is False
+    acts = _gap_actions(res)
+    assert list(acts) == ["eggs_sync_qc_owner"]
+    assert acts["eggs_sync_qc_owner"].args == {"key": "RFID-1"}
+    assert acts["eggs_sync_qc_owner"].missing == []
+
+
+def test_actions_missing_component_has_no_action(base_cfg, cal):
+    gw = FakeGateway(
+        issues={"RFID-1": _make_story(components=())},
+        default_transitions=["Analysis Done"],
+    )
+    res = Actions(gw, base_cfg, cal).story_step(
+        key="RFID-1", step="analysis_done", identity=BA
+    )
+    assert res.ok is False
+    assert "chưa có Component" in res.message
+    assert not res.actions
+
+
+def test_actions_ready_for_dev_gaps(base_cfg, cal):
+    gw = FakeGateway(
+        issues={"RFID-1": _make_story(status="Analyzed", due_date=None)},
+        default_transitions=["Ready For Dev"],
+    )
+    res = Actions(gw, base_cfg, cal).story_step(
+        key="RFID-1", step="ready_for_dev", identity=BA
+    )
+    assert res.ok is False
+    assert "chưa có Due Date" in res.message
+    assert "chưa có Dev Task nào" in res.message
+    acts = _gap_actions(res)
+    assert acts["eggs_create_issue"].args == {
+        "project": "RFID",
+        "parent": "RFID-1",
+        "issue_type": "dev_task",
+    }
+    assert acts["eggs_create_issue"].missing == [
+        "summary",
+        "estimate",
+        "part",
+        "assignee",
+    ]
+    assert acts["eggs_flow_reschedule"].args == {"story_key": "RFID-1"}
+    assert acts["eggs_flow_reschedule"].missing == ["new_due", "reason"]

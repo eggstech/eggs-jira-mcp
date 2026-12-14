@@ -9,6 +9,7 @@ from datetime import date, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+from .agenda import SuggestedAction
 from .calendar import WorkCalendar
 from .config import EggsConfig
 from .gateway import JiraError, JiraGateway
@@ -26,6 +27,7 @@ class ActionResult:
     next: Any = None
     code: str | None = None
     missing: list[str] | None = None
+    actions: list[SuggestedAction] | None = None
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,56 @@ def clip(text: str, limit: int = 250) -> tuple[str, bool]:
     if len(text) <= limit:
         return text, False
     return text[:limit] + "…", True
+
+
+def _schedule_action(key: str) -> SuggestedAction:
+    return SuggestedAction(
+        tool="eggs_schedule",
+        args={"key": key},
+        missing=["start", "end", "estimate"],
+    )
+
+
+def _reschedule_action(key: str) -> SuggestedAction:
+    return SuggestedAction(
+        tool="eggs_request_reschedule",
+        args={"key": key},
+        missing=["proposed_end", "reason"],
+    )
+
+
+def _qc_start_action(key: str) -> SuggestedAction:
+    return SuggestedAction(tool="eggs_qc_start", args={"key": key}, missing=[])
+
+
+def _story_gap_actions(key: str, missing: list[str]) -> list[SuggestedAction]:
+    """Tools that fill the gaps a story step reports (component has no tool)."""
+    actions: list[SuggestedAction] = []
+    if "dev_task" in missing:
+        actions.append(
+            SuggestedAction(
+                tool="eggs_create_issue",
+                args={
+                    "project": key.split("-")[0],
+                    "parent": key,
+                    "issue_type": "dev_task",
+                },
+                missing=["summary", "estimate", "part", "assignee"],
+            )
+        )
+    if "qc_owner" in missing:
+        actions.append(
+            SuggestedAction(tool="eggs_sync_qc_owner", args={"key": key}, missing=[])
+        )
+    if "due_date" in missing:
+        actions.append(
+            SuggestedAction(
+                tool="eggs_flow_reschedule",
+                args={"story_key": key},
+                missing=["new_due", "reason"],
+            )
+        )
+    return actions
 
 
 def _next_ba_step(fitting: str) -> str:
@@ -155,7 +207,11 @@ class Actions:
         return matched, avail_names
 
     def _unavailable_result(
-        self, key: str, logical_trans_name: str, avail_names: list[str]
+        self,
+        key: str,
+        logical_trans_name: str,
+        avail_names: list[str],
+        actions: list[SuggestedAction] | None = None,
     ) -> ActionResult:
         default_names = {
             "analysis_done": "Analysis Done",
@@ -178,7 +234,18 @@ class Actions:
             ),
             changes=[],
             next_actions=[],
+            actions=actions or None,
         )
+
+    def _out_of_order_actions(self, issue: Issue) -> list[SuggestedAction]:
+        """Next step for a work item whose transition is missing: start or schedule."""
+        if issue.baseline_end is None:
+            return [_schedule_action(issue.key)]
+        if issue.status in ("todo", "open"):
+            return [
+                SuggestedAction(tool="eggs_start", args={"key": issue.key}, missing=[])
+            ]
+        return []
 
     def _do_transition(
         self,
@@ -292,6 +359,7 @@ class Actions:
                 ),
                 changes=[],
                 next_actions=[],
+                actions=[_reschedule_action(key)],
             )
         if end < start:
             return ActionResult(
@@ -368,6 +436,7 @@ class Actions:
                     ),
                     changes=[],
                     next_actions=["request_reschedule"],
+                    actions=[_reschedule_action(key)],
                 )
             if start is None or end is None or not estimate or not estimate.strip():
                 return ActionResult(
@@ -423,6 +492,7 @@ class Actions:
                 ),
                 changes=[],
                 next_actions=["schedule"],
+                actions=[_schedule_action(key)],
             )
 
         matched, avail = self._find_transition(key, "start")
@@ -602,7 +672,9 @@ class Actions:
 
         matched, avail = self._find_transition(key, "submit_qc")
         if not matched:
-            return self._unavailable_result(key, "submit_qc", avail)
+            return self._unavailable_result(
+                key, "submit_qc", avail, self._out_of_order_actions(issue)
+            )
 
         changes = ["Chuyển trạng thái sang QC TO DO"]
         if issue.type in ("adhoc", "bug") and effective_qc_owner:
@@ -664,7 +736,9 @@ class Actions:
 
         matched, avail = self._find_transition(key, "finish")
         if not matched:
-            return self._unavailable_result(key, "finish", avail)
+            return self._unavailable_result(
+                key, "finish", avail, self._out_of_order_actions(issue)
+            )
 
         changes = ["Chuyển trạng thái sang Done"]
         if time_spent:
@@ -1235,6 +1309,9 @@ class Actions:
                 ),
                 changes=[],
                 next_actions=[],
+                actions=(
+                    [_qc_start_action(key)] if issue.status == "ready_for_qc" else None
+                ),
             )
 
         if not note or not note.strip():
@@ -1444,7 +1521,12 @@ class Actions:
 
         matched, avail = self._find_transition(key, "qc_fail")
         if not matched:
-            return self._unavailable_result(key, "qc_fail", avail)
+            return self._unavailable_result(
+                key,
+                "qc_fail",
+                avail,
+                [_qc_start_action(key)] if issue.status == "ready_for_qc" else None,
+            )
 
         changes = [f"Chuyển trạng thái QC Fail: {reason}"]
         for b in actual_bugs:
@@ -1730,6 +1812,7 @@ class Actions:
                     changes=[],
                     next_actions=[],
                     missing=missing,
+                    actions=_story_gap_actions(key, missing) or None,
                 )
 
             warning: str | None = None
@@ -1871,6 +1954,7 @@ class Actions:
                     changes=[],
                     next_actions=[],
                     missing=missing,
+                    actions=_story_gap_actions(key, missing) or None,
                 )
 
             changes = ["Analyzed → Ready For Dev (Ready For Dev)"]

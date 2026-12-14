@@ -573,6 +573,10 @@ def action_result_to_dict(res: ActionResult) -> dict[str, Any]:
         out["code"] = res.code
     if res.missing is not None:
         out["missing"] = res.missing
+    if res.actions:
+        out["actions"] = [
+            {"tool": a.tool, "args": a.args, "missing": a.missing} for a in res.actions
+        ]
     return out
 
 

@@ -5853,3 +5853,126 @@ def test_block_long_reason_is_cut_and_full_text_commented(cfg, cal):
     call = [c for c in gw.calls if c[0] == "transition"][0]
     assert call[2]["fields"]["customfield_block_reason"] == reason[:250] + "…"
     assert reason in call[2]["comment"]
+
+
+# --- suggested next actions on out-of-order refusals ---------------------
+
+
+def _acts(res):
+    return [
+        {"tool": a.tool, "args": a.args, "missing": a.missing}
+        for a in (res.actions or [])
+    ]
+
+
+SCHEDULE_ACTION = {
+    "tool": "eggs_schedule",
+    "args": {"key": "HMKPOS-101"},
+    "missing": ["start", "end", "estimate"],
+}
+QC_START_ACTION = {
+    "tool": "eggs_qc_start",
+    "args": {"key": "HMKPOS-101"},
+    "missing": [],
+}
+RESCHEDULE_ACTION = {
+    "tool": "eggs_request_reschedule",
+    "args": {"key": "HMKPOS-101"},
+    "missing": ["proposed_end", "reason"],
+}
+
+
+def _task_gw(status="DEV To Do", baseline=None, transitions=()):
+    fields = {
+        "summary": "Task",
+        "project": {"key": "HMKPOS"},
+        "issuetype": {"name": "Dev Task", "subtask": True},
+        "status": {"name": status},
+    }
+    if baseline:
+        fields["customfield_baseline_end"] = baseline
+    return FakeGateway(
+        issues={"HMKPOS-101": {"key": "HMKPOS-101", "fields": fields}},
+        transitions={"HMKPOS-101": list(transitions)},
+    )
+
+
+def test_actions_start_without_baseline_suggests_schedule(cfg, cal):
+    res = _make_actions(_task_gw(), cfg, cal).start("HMKPOS-101")
+    assert res.ok is False
+    assert _acts(res) == [SCHEDULE_ACTION]
+
+
+def test_actions_start_with_baseline_and_dates_suggests_reschedule(cfg, cal):
+    gw = _task_gw(baseline="2026-11-20", transitions=["Start"])
+    res = _make_actions(gw, cfg, cal).start(
+        "HMKPOS-101", start=TODAY, end=date(2026, 11, 25), estimate="2d"
+    )
+    assert res.ok is False
+    assert "đã có Baseline" in res.message
+    assert _acts(res) == [RESCHEDULE_ACTION]
+
+
+def test_actions_start_with_planned_end_in_past_suggests_reschedule(cfg, cal):
+    gw = _task_gw(transitions=["Schedule", "Start"])
+    res = _make_actions(gw, cfg, cal).start(
+        "HMKPOS-101", start=date(2026, 11, 1), end=date(2026, 11, 10), estimate="2d"
+    )
+    assert res.ok is False
+    assert "không được trước ngày hôm nay" in res.message
+    assert _acts(res) == [RESCHEDULE_ACTION]
+
+
+def test_actions_qc_pass_while_qc_to_do_suggests_qc_start(cfg, cal):
+    gw = _task_gw(status="QC TO DO", baseline="2026-11-20")
+    res = _make_actions(gw, cfg, cal).qc_pass("HMKPOS-101", note="ok")
+    assert res.ok is False
+    assert _acts(res) == [QC_START_ACTION]
+
+
+def test_actions_qc_fail_while_qc_to_do_suggests_qc_start(cfg, cal):
+    gw = _task_gw(status="QC TO DO", baseline="2026-11-20")
+    gw.issues["HMKPOS-101"]["fields"]["issuetype"] = {"name": "Story"}
+    res = _make_actions(gw, cfg, cal).qc_fail(
+        "HMKPOS-101", reason="bad", bugs=["Lỗi A"]
+    )
+    assert res.ok is False
+    assert "không khả dụng" in res.message
+    assert _acts(res) == [QC_START_ACTION]
+
+
+@pytest.mark.parametrize("method", ["submit_qc", "finish"])
+def test_actions_missing_transition_not_started_with_baseline_suggests_start(
+    cfg, cal, method
+):
+    gw = _task_gw(baseline="2026-11-20")
+    res = getattr(_make_actions(gw, cfg, cal), method)("HMKPOS-101")
+    assert res.ok is False
+    assert _acts(res) == [
+        {"tool": "eggs_start", "args": {"key": "HMKPOS-101"}, "missing": []}
+    ]
+
+
+@pytest.mark.parametrize("method", ["submit_qc", "finish"])
+def test_actions_missing_transition_without_baseline_suggests_schedule(
+    cfg, cal, method
+):
+    res = getattr(_make_actions(_task_gw(), cfg, cal), method)("HMKPOS-101")
+    assert res.ok is False
+    assert _acts(res) == [SCHEDULE_ACTION]
+
+
+def test_actions_absent_for_unlisted_refusals_and_success(cfg, cal):
+    from mcp_atlassian.eggs.tools import action_result_to_dict
+
+    gw = _task_gw(baseline="2026-11-20", transitions=["Start"])
+    ok = _make_actions(gw, cfg, cal).start("HMKPOS-101")
+    assert ok.ok is True
+    assert "actions" not in action_result_to_dict(ok)
+    refused = _make_actions(_task_gw(), cfg, cal).start("HMKPOS-101")
+    assert action_result_to_dict(refused)["actions"][0]["tool"] == "eggs_schedule"
+    est = _make_actions(_task_gw(), cfg, cal).schedule(
+        "HMKPOS-101", start=TODAY, end=TODAY, estimate=" "
+    )
+    assert est.ok is False
+    assert "actions" not in action_result_to_dict(est)

@@ -3064,6 +3064,25 @@ class TestRepeatErrorWrapper:
         assert third["changes"] == []
 
     @pytest.mark.asyncio
+    async def test_wrapper_keeps_actions_on_repeat_error(self):
+        from mcp_atlassian.eggs.actions import ActionResult, SuggestedAction
+        from mcp_atlassian.eggs.tools import action_result_to_dict
+
+        res = ActionResult(
+            ok=False,
+            message="Thiếu lịch.",
+            changes=[],
+            next_actions=[],
+            actions=[SuggestedAction("eggs_schedule", {"key": "A-1"}, ["start"])],
+        )
+        bad = json.dumps(action_result_to_dict(res), ensure_ascii=False)
+        third = json.loads((await self._run([bad] * 3))[2])
+        assert third["code"] == "repeat_error"
+        assert third["actions"] == [
+            {"tool": "eggs_schedule", "args": {"key": "A-1"}, "missing": ["start"]}
+        ]
+
+    @pytest.mark.asyncio
     async def test_wrapper_ignores_success_results(self):
         ok = json.dumps({"ok": True, "message": "Xong."})
         out = await self._run([ok] * 5)
