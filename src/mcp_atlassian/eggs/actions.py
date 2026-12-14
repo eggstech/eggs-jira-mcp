@@ -3740,7 +3740,8 @@ class Actions:
             except Exception:  # noqa: BLE001 - Jira validates on create anyway
                 options = []
         if not part or not part.strip():
-            opts = f" Chọn: {', '.join(options)}." if options else ""
+            shown = options or list(self.cfg.dev_task_parts)
+            opts = f" Chọn: {', '.join(shown)}." if shown else ""
             return refuse(f"Dev Task cần Part.{opts}", ["part"])
         part = part.strip()
         if options:

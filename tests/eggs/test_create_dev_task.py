@@ -255,3 +255,10 @@ def test_missing_estimate_message_unchanged(cfg):  # noqa: F811
     gw = _gw(_parent("EGGSBOX-1", "Story", "Dev In Progress"))
     res = _create(_actions(gw, cfg), estimate=None)
     assert res.message == "Dev Task cần Estimate dạng 2h, 1d 4h, 30m."
+
+
+def test_missing_part_message_falls_back_to_config_options(cfg):  # noqa: F811
+    gw = _gw(_parent("EGGSBOX-1", "Story", "Dev In Progress"))
+    gw.allowed_field_values.clear()  # Jira lookup returns nothing
+    res = _create(_actions(gw, cfg), part=None)
+    assert res.message == "Dev Task cần Part. Chọn: FE APP, BE, FE WEB, Fullstack, AI."
