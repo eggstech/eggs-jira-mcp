@@ -442,7 +442,13 @@ def _mark_repeat_error(ctx: Context, tool_name: str, result: Any) -> Any:
         message = data.get("message")
         if not isinstance(message, str):
             return result
-        if not repeat_guard.hit(caller_key(ctx), tool_name, message, time.monotonic()):
+        identity = json.dumps(
+            [message, data.get("errors"), data.get("missing")],
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        if not repeat_guard.hit(caller_key(ctx), tool_name, identity, time.monotonic()):
             return result
         data["message"] = message + REPEAT_SUFFIX
         data["code"] = REPEAT_CODE
@@ -483,9 +489,12 @@ def eggs_structured_errors(func: Any) -> Any:
                     "Jira từ chối quyền truy cập (token hết hạn hoặc thiếu quyền)."
                 ) from raw
             text = str(exc).lower()
-            missing = exc.status_code == 404 or any(
-                marker in text
-                for marker in ("not found", "does not exist", "không tồn tại")
+            missing = exc.status_code == 404 or (
+                exc.status_code != 400
+                and any(
+                    marker in text
+                    for marker in ("not found", "does not exist", "không tồn tại")
+                )
             )
             if key and missing:
                 return _structured_error(
@@ -848,7 +857,8 @@ def _dev_task_parts() -> list[str]:
     """Part options for tool descriptions; config at registration, else defaults."""
     try:
         return list(load_config().dev_task_parts)
-    except (ValueError, OSError):
+    except Exception as exc:  # noqa: BLE001 - a bad config must not stop startup
+        logger.warning("Không đọc được dev_task_parts: %s", _safe_exception_text(exc))
         return list(DEFAULT_DEV_TASK_PARTS)
 
 

@@ -3083,6 +3083,35 @@ class TestRepeatErrorWrapper:
         ]
 
     @pytest.mark.asyncio
+    async def test_repeat_guard_distinguishes_different_errors(self):
+        def bad(err: str) -> str:
+            return json.dumps(
+                {"ok": False, "message": "Kế hoạch không hợp lệ.", "errors": [err]}
+            )
+
+        out = await self._run([bad("a"), bad("b"), bad("c"), bad("d")])
+        assert all("code" not in json.loads(o) for o in out)
+
+    @pytest.mark.asyncio
+    async def test_repeat_guard_distinguishes_missing_values(self):
+        def bad(miss: str) -> str:
+            return json.dumps(
+                {"ok": False, "message": "Thiếu dữ liệu.", "missing": [miss]}
+            )
+
+        out = await self._run([bad("a"), bad("b"), bad("c")])
+        assert all("code" not in json.loads(o) for o in out)
+
+    @pytest.mark.asyncio
+    async def test_repeat_guard_trips_on_identical_errors(self):
+        bad = json.dumps(
+            {"ok": False, "message": "Kế hoạch không hợp lệ.", "errors": ["a"]}
+        )
+        out = await self._run([bad] * 3)
+        assert "code" not in json.loads(out[1])
+        assert json.loads(out[2])["code"] == "repeat_error"
+
+    @pytest.mark.asyncio
     async def test_wrapper_ignores_success_results(self):
         ok = json.dumps({"ok": True, "message": "Xong."})
         out = await self._run([ok] * 5)
@@ -3141,6 +3170,27 @@ class TestJiraErrorDetail:
         data = await self._run(cfg, JiraError("bad", status_code=400))
         assert "Chi tiết" not in data["message"]
 
+    @pytest.mark.asyncio
+    async def test_400_does_not_exist_is_not_missing_issue(self, cfg: EggsConfig):
+        from mcp_atlassian.eggs.gateway import JiraError
+
+        exc = JiraError(
+            "The user 'x' does not exist",
+            status_code=400,
+            error_messages=["The user 'x' does not exist."],
+        )
+        data = await self._run(cfg, exc)
+        assert "Không tìm thấy issue" not in data["message"]
+        assert "Chi tiết:" in data["message"]
+        assert "The user 'x' does not exist." in data["message"]
+
+    @pytest.mark.asyncio
+    async def test_404_still_missing_issue(self, cfg: EggsConfig):
+        from mcp_atlassian.eggs.gateway import JiraError
+
+        data = await self._run(cfg, JiraError("gone", status_code=404))
+        assert "Không tìm thấy issue RFID-1" in data["message"]
+
     def test_jira_detail_strips_urls_and_caps_length(self):
         from mcp_atlassian.eggs.gateway import JiraError
 
@@ -3167,3 +3217,12 @@ class TestJiraErrorDetail:
         data = await self._run(cfg, HTTPError("400 Client Error", response=resp))
         assert "Summary too long" in data["message"]
         assert "customfield_10702: Field cannot be set" in data["message"]
+
+
+def test_dev_task_parts_falls_back_on_any_exception():
+    from mcp_atlassian.eggs.tools import DEFAULT_DEV_TASK_PARTS, _dev_task_parts
+
+    with patch(
+        "mcp_atlassian.eggs.tools.load_config", side_effect=TypeError("bad yaml")
+    ):
+        assert _dev_task_parts() == list(DEFAULT_DEV_TASK_PARTS)
