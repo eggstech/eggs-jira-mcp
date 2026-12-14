@@ -5913,14 +5913,14 @@ def test_actions_start_with_baseline_and_dates_suggests_reschedule(cfg, cal):
     assert _acts(res) == [RESCHEDULE_ACTION]
 
 
-def test_actions_start_with_planned_end_in_past_suggests_reschedule(cfg, cal):
+def test_actions_start_with_planned_end_in_past_no_baseline_suggests_schedule(cfg, cal):
     gw = _task_gw(transitions=["Schedule", "Start"])
     res = _make_actions(gw, cfg, cal).start(
         "HMKPOS-101", start=date(2026, 11, 1), end=date(2026, 11, 10), estimate="2d"
     )
     assert res.ok is False
     assert "không được trước ngày hôm nay" in res.message
-    assert _acts(res) == [RESCHEDULE_ACTION]
+    assert _acts(res) == [SCHEDULE_ACTION]
 
 
 def test_actions_qc_pass_while_qc_to_do_suggests_qc_start(cfg, cal):

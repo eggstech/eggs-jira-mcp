@@ -359,7 +359,11 @@ class Actions:
                 ),
                 changes=[],
                 next_actions=[],
-                actions=[_reschedule_action(key)],
+                actions=[
+                    _schedule_action(key)
+                    if issue.baseline_end is None
+                    else _reschedule_action(key)
+                ],
             )
         if end < start:
             return ActionResult(
