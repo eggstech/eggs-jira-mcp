@@ -15,6 +15,7 @@ from mcp_atlassian.eggs.actions import ActionResult
 from mcp_atlassian.eggs.agenda import AgendaItem, SuggestedAction
 from mcp_atlassian.eggs.calendar import WorkCalendar
 from mcp_atlassian.eggs.config import EggsConfig, ProjectConfig
+from mcp_atlassian.eggs.repeat_guard import repeat_guard
 from mcp_atlassian.eggs.tools import (
     ALL_EGGS_TOOL_NAMES,
     READ_EGGS_TOOL_NAMES,
@@ -38,6 +39,7 @@ TODAY = date(2026, 11, 18)
 
 @pytest.fixture(autouse=True)
 def _reset_tools_state():
+    repeat_guard.clear()
     clear_identity_cache()
     set_roles_reader(None)
     yield
@@ -3026,3 +3028,42 @@ class TestWriteNextFromStore:
 
         assert store.refreshed == []
         assert data["ok"] is True
+
+
+class TestRepeatErrorWrapper:
+    SUFFIX = (
+        " Đã lỗi giống hệt 3 lần — dừng thử lại, hỏi người dùng thông tin còn thiếu."
+    )
+
+    async def _run(self, payloads: list[str], ctx: Any = None) -> list[str]:
+        from mcp_atlassian.eggs.tools import eggs_structured_errors
+
+        it = iter(payloads)
+
+        async def eggs_fake(ctx: Any) -> str:
+            return next(it)
+
+        wrapped = eggs_structured_errors(eggs_fake)
+        ctx = ctx or MagicMock(request_context=None)
+        with patch(
+            "mcp_atlassian.eggs.tools._with_issue_links",
+            AsyncMock(side_effect=lambda r: r),
+        ):
+            return [await wrapped(ctx) for _ in payloads]
+
+    @pytest.mark.asyncio
+    async def test_wrapper_marks_repeat_error(self):
+        bad = json.dumps({"ok": False, "message": "Thiếu Part.", "changes": []})
+        out = await self._run([bad] * 3)
+        assert json.loads(out[0]) == json.loads(bad)
+        third = json.loads(out[2])
+        assert third["code"] == "repeat_error"
+        assert third["message"].endswith(self.SUFFIX)
+        assert third["message"].startswith("Thiếu Part.")
+        assert third["changes"] == []
+
+    @pytest.mark.asyncio
+    async def test_wrapper_ignores_success_results(self):
+        ok = json.dumps({"ok": True, "message": "Xong."})
+        out = await self._run([ok] * 5)
+        assert out == [ok] * 5

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import threading
+import time
 from collections.abc import Iterable, Sequence
 from datetime import date, datetime, timedelta
 from functools import wraps
@@ -56,6 +57,12 @@ from mcp_atlassian.eggs.links import enrich_result
 from mcp_atlassian.eggs.plan import PlanError, dump_plan, parse_plan
 from mcp_atlassian.eggs.plan_apply import apply_plan, export_epic
 from mcp_atlassian.eggs.plan_validate import load_plan_context, validate_plan
+from mcp_atlassian.eggs.repeat_guard import (
+    REPEAT_CODE,
+    REPEAT_SUFFIX,
+    caller_key,
+    repeat_guard,
+)
 from mcp_atlassian.eggs.report import (
     Snapshot,
     build_snapshot,
@@ -416,6 +423,28 @@ async def _with_issue_links(result: Any) -> Any:
         return result
 
 
+def _mark_repeat_error(ctx: Context, tool_name: str, result: Any) -> Any:
+    """Flag the 3rd identical failure so the agent stops retrying."""
+    if not isinstance(result, str) or not result.lstrip().startswith("{"):
+        return result
+    try:
+        data = json.loads(result)
+        if not isinstance(data, dict) or data.get("ok") is not False:
+            return result
+        message = data.get("message")
+        if not isinstance(message, str):
+            return result
+        if not repeat_guard.hit(caller_key(ctx), tool_name, message, time.monotonic()):
+            return result
+        data["message"] = message + REPEAT_SUFFIX
+        data["code"] = REPEAT_CODE
+        indent = 2 if "\n" in result else None
+        return json.dumps(data, ensure_ascii=False, indent=indent)
+    except Exception as exc:  # noqa: BLE001 - the guard must never break a tool
+        logger.debug("Repeat guard lỗi: %s", _safe_exception_text(exc))
+        return result
+
+
 def eggs_structured_errors(func: Any) -> Any:
     """Turn Jira/parse exceptions into a Vietnamese ActionResult.
 
@@ -426,7 +455,8 @@ def eggs_structured_errors(func: Any) -> Any:
 
     @wraps(func)
     async def wrapper(ctx: Context, *args: Any, **kwargs: Any) -> Any:
-        return await _with_issue_links(await _call(ctx, *args, **kwargs))
+        result = await _with_issue_links(await _call(ctx, *args, **kwargs))
+        return _mark_repeat_error(ctx, tool_name, result)
 
     async def _call(ctx: Context, *args: Any, **kwargs: Any) -> Any:
         try:
