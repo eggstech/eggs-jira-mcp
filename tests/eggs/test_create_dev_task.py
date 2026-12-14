@@ -236,3 +236,22 @@ def test_duplicate_warning_ignores_part_case_without_options(cfg):  # noqa: F811
     res = _create(_actions(gw, cfg), part="be")
     assert res.ok
     assert "EGGSBOX-5" in res.message
+
+
+def test_missing_part_message_lists_options(cfg):  # noqa: F811
+    gw = _gw(_parent("EGGSBOX-1", "Story", "Dev In Progress"))
+    gw.allowed_field_values[("EGGSBOX", "Dev Task", PART_FIELD)] = [
+        "FE APP",
+        "BE",
+        "FE WEB",
+        "Fullstack",
+        "AI",
+    ]
+    res = _create(_actions(gw, cfg), part=None)
+    assert res.message == "Dev Task cần Part. Chọn: FE APP, BE, FE WEB, Fullstack, AI."
+
+
+def test_missing_estimate_message_unchanged(cfg):  # noqa: F811
+    gw = _gw(_parent("EGGSBOX-1", "Story", "Dev In Progress"))
+    res = _create(_actions(gw, cfg), estimate=None)
+    assert res.message == "Dev Task cần Estimate dạng 2h, 1d 4h, 30m."

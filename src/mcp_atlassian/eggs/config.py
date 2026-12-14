@@ -42,6 +42,9 @@ class ProjectConfig:
     frozen: bool = False
 
 
+DEFAULT_DEV_TASK_PARTS: tuple[str, ...] = ("FE APP", "BE", "FE WEB", "Fullstack", "AI")
+
+
 @dataclass(frozen=True)
 class EggsConfig:
     lead_user: str
@@ -101,6 +104,11 @@ class EggsConfig:
     component_roles: list[str] = field(default_factory=lambda: ["lead_ba", "qc"])
     # 27/11: UAT Sign-off needs a Done Release card (JMWE validator on EGGS - Flow).
     release_gate_projects: list[str] = field(default_factory=lambda: ["EGGSBOX"])
+    # Part values shown in the create_issue tool description (Jira stays the
+    # source of truth when validating).
+    dev_task_parts: list[str] = field(
+        default_factory=lambda: list(DEFAULT_DEV_TASK_PARTS)
+    )
 
     def __post_init__(self) -> None:
         if self.roles:
@@ -422,4 +430,7 @@ def load_config(path: str | None = None) -> EggsConfig:
         ),
         component_roles=data.get("component_roles", ["lead_ba", "qc"]),
         release_gate_projects=_release_gate_projects(data),
+        dev_task_parts=[
+            str(p) for p in data.get("dev_task_parts", DEFAULT_DEV_TASK_PARTS)
+        ],
     )

@@ -36,7 +36,11 @@ from mcp_atlassian.eggs.agenda import (
     mentioned_keys,
 )
 from mcp_atlassian.eggs.calendar import WorkCalendar
-from mcp_atlassian.eggs.config import EggsConfig, load_config
+from mcp_atlassian.eggs.config import (
+    DEFAULT_DEV_TASK_PARTS,
+    EggsConfig,
+    load_config,
+)
 from mcp_atlassian.eggs.gateway import JiraError, JiraGateway
 from mcp_atlassian.eggs.gateway_atlassian import AtlassianGateway, _handle_http_error
 from mcp_atlassian.eggs.gateway_recording import RecordingGateway
@@ -791,6 +795,14 @@ def _report_key_count(snapshot: Snapshot, cfg: EggsConfig, keys: list[str]) -> i
             or snapshot.issues[key].type in report_types
         )
     )
+
+
+def _dev_task_parts() -> list[str]:
+    """Part options for tool descriptions; config at registration, else defaults."""
+    try:
+        return list(load_config().dev_task_parts)
+    except (ValueError, OSError):
+        return list(DEFAULT_DEV_TASK_PARTS)
 
 
 def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
@@ -2756,8 +2768,9 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
             str | None,
             Field(
                 description=(
-                    "Username người nhận việc. Bỏ trống: Dev tạo bug/adhoc và BA "
-                    "tạo Story thì giao cho chính người tạo; còn lại phải nêu"
+                    "Username người thực hiện. Bắt buộc phải nêu, trừ khi bỏ trống "
+                    "được giao cho chính người tạo: Dev tạo bug/adhoc/dev_task, "
+                    "BA tạo Story. Bug con (bug_sub) không cần"
                 ),
                 default=None,
             ),
@@ -2788,12 +2801,20 @@ def register_eggs_tools(server: FastMCP, *, force: bool = False) -> None:
         ] = None,
         part: Annotated[
             str | None,
-            Field(description="Part của Dev Task (BE, FE APP, ...)", default=None),
+            Field(
+                description=(
+                    "Part của Dev Task, bắt buộc với Dev Task. Giá trị hợp lệ: "
+                    f"{', '.join(_dev_task_parts())}"
+                ),
+                default=None,
+            ),
         ] = None,
         estimate: Annotated[
             str | None,
             Field(
-                description="Original Estimate của Dev Task, vd. 2h, 1d 4h",
+                description=(
+                    "Original Estimate, bắt buộc với Dev Task, dạng 2h, 1d 4h, 30m"
+                ),
                 default=None,
             ),
         ] = None,

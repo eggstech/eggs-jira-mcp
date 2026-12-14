@@ -131,6 +131,53 @@ def make_dummy_context(token: str = "tok-1", user: str = "dev.user") -> Any:
     return ctx
 
 
+async def _create_issue_param_descriptions() -> dict[str, str]:
+    server = FastMCP("test_jira")
+    register_eggs_tools(server, force=True)
+    tool = next(
+        t for t in await server.list_tools() if t.name.endswith("eggs_create_issue")
+    )
+    return {
+        name: prop.get("description", "")
+        for name, prop in tool.parameters["properties"].items()
+    }
+
+
+class TestCreateIssueArgumentDescriptions:
+    @pytest.mark.asyncio
+    async def test_estimate_description_says_required_for_dev_task(self):
+        desc = await _create_issue_param_descriptions()
+        assert "bắt buộc với Dev Task" in desc["estimate"]
+        assert "2h" in desc["estimate"]
+
+    @pytest.mark.asyncio
+    async def test_part_description_lists_options_from_config(
+        self, cfg: EggsConfig, monkeypatch: pytest.MonkeyPatch
+    ):
+        parts = ["FE APP", "BE", "FE WEB", "Fullstack", "AI"]
+        monkeypatch.setattr(
+            "mcp_atlassian.eggs.tools.load_config",
+            lambda *a, **k: dataclasses.replace(cfg, dev_task_parts=parts),
+        )
+        desc = await _create_issue_param_descriptions()
+        assert all(p in desc["part"] for p in parts)
+        assert "bắt buộc" in desc["part"]
+
+    @pytest.mark.asyncio
+    async def test_part_description_falls_back_without_config(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.delenv("EGGS_CONFIG", raising=False)
+        desc = await _create_issue_param_descriptions()
+        assert "FE APP" in desc["part"] and "Fullstack" in desc["part"]
+
+    @pytest.mark.asyncio
+    async def test_assignee_description_states_when_required(self):
+        desc = await _create_issue_param_descriptions()
+        assert "Bắt buộc" in desc["assignee"]
+        assert "bug_sub" in desc["assignee"]
+
+
 class TestEggsToolsRegistration:
     @pytest.mark.asyncio
     async def test_toolsets_eggs_lists_exactly_25_names(
