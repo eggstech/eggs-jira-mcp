@@ -8,6 +8,7 @@ import pytest
 from mcp_atlassian.eggs.actions import (
     Actions,
     EndDayEntry,
+    clip,
     has_ac_heading,
     update_ac_section,
 )
@@ -5803,3 +5804,52 @@ class TestDecideRescheduleNewEnd:
         assert res.ok is False
         assert "Người yêu cầu không được tự duyệt" in res.message
         assert not [c for c in gw.calls if c[0] in ("update_fields", "transition")]
+
+
+def test_clip_boundaries():
+    assert clip("á" * 250) == ("á" * 250, False)
+    assert clip("á" * 251) == ("á" * 250 + "…", True)
+
+
+def test_triage_open_long_summary_is_cut_and_full_text_kept(cfg, cal):
+    gateway = _ops_epic_gateway(cfg)
+    actions = _make_actions(gateway, cfg, cal)
+    text = "x" * 300
+    res = actions.triage_open(
+        project="HMKPOS",
+        text=text,
+        source_url="https://chat.google.com/room/123",
+        reported_by="Store Manager",
+    )
+    assert res.ok is True
+    assert "rút gọn" in res.message
+    fields = [c for c in gateway.calls if c[0] == "create_issue"][0][1][0]
+    assert fields["summary"] == text[:250] + "…"
+    assert fields["description"].startswith(text)
+
+
+def test_triage_open_short_summary_has_no_description_or_note(cfg, cal):
+    gateway = _ops_epic_gateway(cfg)
+    actions = _make_actions(gateway, cfg, cal)
+    res = actions.triage_open(
+        project="HMKPOS",
+        text="short",
+        source_url="https://chat.google.com/room/123",
+        reported_by="Store Manager",
+    )
+    fields = [c for c in gateway.calls if c[0] == "create_issue"][0][1][0]
+    assert "description" not in fields
+    assert "rút gọn" not in res.message
+
+
+def test_block_long_reason_is_cut_and_full_text_commented(cfg, cal):
+    data = _base_fixtures(cfg)
+    gw = FakeGateway(issues=data["issues"], transitions=data["transitions"])
+    actions = _make_actions(gw, cfg, cal)
+    reason = "r" * 300
+    res = actions.block("HMKPOS-101", reason=reason, blocked_by="Nội bộ")
+    assert res.ok is True
+    assert "rút gọn" in res.message
+    call = [c for c in gw.calls if c[0] == "transition"][0]
+    assert call[2]["fields"]["customfield_block_reason"] == reason[:250] + "…"
+    assert reason in call[2]["comment"]

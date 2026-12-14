@@ -36,6 +36,13 @@ class EndDayEntry:
     move_to: Literal["ready_for_qc", "done"] | None = None
 
 
+def clip(text: str, limit: int = 250) -> tuple[str, bool]:
+    """Cut text to ``limit`` chars (plus an ellipsis); say whether it was cut."""
+    if len(text) <= limit:
+        return text, False
+    return text[:limit] + "…", True
+
+
 def _next_ba_step(fitting: str) -> str:
     """Sentence telling the BA which story step fits the current status."""
     if not fitting:
@@ -718,16 +725,22 @@ class Actions:
         if not matched:
             return self._unavailable_result(key, "block", avail)
 
+        short_reason, reason_cut = clip(reason)
+        cut_note = (
+            " Lý do dài quá 250 ký tự nên đã rút gọn; toàn văn nằm trong comment."
+            if reason_cut
+            else ""
+        )
         changes = [
             "Chuyển trạng thái Block",
             f"Set Blocked By = {blocked_by}",
-            f"Set Block Reason = {reason}",
+            f"Set Block Reason = {short_reason}",
             f'Ghi comment "Block ({blocked_by}): {reason}"',
         ]
         if dry_run:
             return ActionResult(
                 ok=True,
-                message=f"[Dry-run] Sẽ block {key}",
+                message=f"[Dry-run] Sẽ block {key}.{cut_note}",
                 changes=changes,
                 next_actions=["unblock"],
             )
@@ -735,7 +748,7 @@ class Actions:
         payload = issue_fields_for_write(
             self.cfg,
             blocked_by=blocked_by,
-            block_reason=reason,
+            block_reason=short_reason,
         )
         err = self._do_transition(
             key,
@@ -748,7 +761,7 @@ class Actions:
 
         return ActionResult(
             ok=True,
-            message=f"Đã block {key}.",
+            message=f"Đã block {key}.{cut_note}",
             changes=changes,
             next_actions=["unblock"],
         )
@@ -2675,11 +2688,19 @@ class Actions:
             )
 
         report_type_name = self.cfg.issue_types["report"][0]
+        summary, summary_cut = clip(text)
+        cut_note = (
+            " Tiêu đề dài quá 250 ký tự nên đã rút gọn; toàn văn nằm trong mô tả."
+            if summary_cut
+            else ""
+        )
         create_fields: dict[str, Any] = {
             "project": {"key": project},
             "issuetype": {"name": report_type_name},
-            "summary": text,
+            "summary": summary,
         }
+        if summary_cut:
+            create_fields["description"] = text
         if assignee:
             create_fields["assignee"] = {"name": assignee}
         if self.cfg.fields.get("epic_link"):
@@ -2704,6 +2725,7 @@ class Actions:
                 f"Đã tạo phản ánh {new_key}, nhưng transition 'Start Triage' "
                 f"không khả dụng (các transition: {avail_str}). "
                 "Phản ánh vẫn đang ở trạng thái Open và được theo dõi."
+                f"{cut_note}"
             )
             return ActionResult(
                 ok=True,
@@ -2721,7 +2743,7 @@ class Actions:
 
         return ActionResult(
             ok=True,
-            message=f"Đã tạo phản ánh {new_key} và bắt đầu triage.",
+            message=f"Đã tạo phản ánh {new_key} và bắt đầu triage.{cut_note}",
             changes=changes,
             next_actions=["triage_close"],
         )

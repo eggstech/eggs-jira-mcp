@@ -405,6 +405,14 @@ def _safe_exception_text(exc: BaseException) -> str:
     return re.sub(r"https?://\S+", "<url>", text)
 
 
+def _jira_detail(exc: JiraError) -> str:
+    """What Jira said was wrong (URLs removed, capped at 300 chars), or ""."""
+    parts = [str(m).strip() for m in exc.error_messages if str(m).strip()]
+    parts += [f"{k}: {v}" for k, v in exc.errors.items()]
+    text = re.sub(r"https?://\S+", "<url>", "; ".join(parts))
+    return text[:300]
+
+
 async def _with_issue_links(result: Any) -> Any:
     """Add a link and the issue type for every issue key in a JSON result."""
     if not isinstance(result, str) or not result.lstrip().startswith("{"):
@@ -483,11 +491,16 @@ def eggs_structured_errors(func: Any) -> Any:
                 return _structured_error(
                     f"Không tìm thấy issue {key} hoặc bạn không có quyền xem."
                 )
+            detail = _jira_detail(exc)
+            suffix = f" Chi tiết: {detail}" if detail else ""
             if key:
                 return _structured_error(
                     f"Jira báo lỗi khi xử lý {key}. Kiểm tra lại issue rồi thử lại."
+                    f"{suffix}"
                 )
-            return _structured_error("Jira báo lỗi. Kiểm tra lại dữ liệu rồi thử lại.")
+            return _structured_error(
+                f"Jira báo lỗi. Kiểm tra lại dữ liệu rồi thử lại.{suffix}"
+            )
         except (KeyError, ValueError) as exc:
             detail = str(exc)
             if isinstance(exc, ValueError) and any(

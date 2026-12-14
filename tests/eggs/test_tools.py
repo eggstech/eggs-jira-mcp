@@ -20,6 +20,7 @@ from mcp_atlassian.eggs.tools import (
     ALL_EGGS_TOOL_NAMES,
     READ_EGGS_TOOL_NAMES,
     _attach_next_agenda_item,
+    _jira_detail,
     _make_snapshot,
     clear_identity_cache,
     get_roles_reader,
@@ -3067,3 +3068,83 @@ class TestRepeatErrorWrapper:
         ok = json.dumps({"ok": True, "message": "Xong."})
         out = await self._run([ok] * 5)
         assert out == [ok] * 5
+
+
+class TestJiraErrorDetail:
+    @staticmethod
+    async def _run(cfg: EggsConfig, err: Exception) -> dict[str, Any]:
+        server = FastMCP("test_jira")
+        register_eggs_tools(server, force=True)
+        members = ["lead1"]
+        bot = FakeGateway(
+            user="eggsbot",
+            role_members={
+                "RFID": {
+                    "Business Analysts": members,
+                    "Testers": members,
+                    "Developers": members,
+                }
+            },
+        )
+        user = FakeGateway(user="lead1", issues={})
+        user.get_issue = MagicMock(side_effect=err)  # type: ignore[method-assign]
+        with (
+            patch("mcp_atlassian.eggs.tools.load_config", return_value=cfg),
+            patch(
+                "mcp_atlassian.eggs.tools.get_user_gateway",
+                AsyncMock(return_value=user),
+            ),
+            patch("mcp_atlassian.eggs.tools.get_roles_reader", return_value=bot),
+        ):
+            res = await server.call_tool("eggs_qc_start", {"key": "RFID-1"})
+        return json.loads(res.content[0].text)
+
+    @pytest.mark.asyncio
+    async def test_jira_400_detail_in_message(self, cfg: EggsConfig):
+        from mcp_atlassian.eggs.gateway import JiraError
+
+        exc = JiraError(
+            "bad",
+            status_code=400,
+            error_messages=["Summary must be less than 255 characters."],
+            errors={"customfield_10702": "Field cannot be set"},
+        )
+        data = await self._run(cfg, exc)
+        msg = data["message"]
+        assert "Chi tiết:" in msg
+        assert "Summary must be less than 255 characters." in msg
+        assert "customfield_10702: Field cannot be set" in msg
+
+    @pytest.mark.asyncio
+    async def test_400_without_detail_keeps_old_message(self, cfg: EggsConfig):
+        from mcp_atlassian.eggs.gateway import JiraError
+
+        data = await self._run(cfg, JiraError("bad", status_code=400))
+        assert "Chi tiết" not in data["message"]
+
+    def test_jira_detail_strips_urls_and_caps_length(self):
+        from mcp_atlassian.eggs.gateway import JiraError
+
+        exc = JiraError(
+            "x",
+            status_code=400,
+            error_messages=["see https://x.y/secret?token=abc " + "z" * 500],
+        )
+        detail = _jira_detail(exc)
+        assert "https://" not in detail and len(detail) <= 300
+        assert _jira_detail(JiraError("x", status_code=400)) == ""
+
+    @pytest.mark.asyncio
+    async def test_http_error_400_body_parsed(self, cfg: EggsConfig):
+        from requests import Response
+        from requests.exceptions import HTTPError
+
+        resp = Response()
+        resp.status_code = 400
+        resp._content = (
+            b'{"errorMessages":["Summary too long"],'
+            b'"errors":{"customfield_10702":"Field cannot be set"}}'
+        )
+        data = await self._run(cfg, HTTPError("400 Client Error", response=resp))
+        assert "Summary too long" in data["message"]
+        assert "customfield_10702: Field cannot be set" in data["message"]
