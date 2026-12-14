@@ -3226,3 +3226,22 @@ def test_dev_task_parts_falls_back_on_any_exception():
         "mcp_atlassian.eggs.tools.load_config", side_effect=TypeError("bad yaml")
     ):
         assert _dev_task_parts() == list(DEFAULT_DEV_TASK_PARTS)
+
+
+class TestIntentArgsMatchToolSchemas:
+    @pytest.mark.asyncio
+    async def test_intent_required_args_exist_on_tool(self) -> None:
+        from mcp_atlassian.eggs.agenda import INTENTS
+
+        server = FastMCP("test_jira")
+        register_eggs_tools(server, force=True)
+        params = {
+            t.name.removeprefix("jira_"): set(t.parameters["properties"])
+            for t in await server.list_tools()
+        }
+        bad = {
+            i.name: sorted(set(i.required) - params[i.tool])
+            for i in INTENTS
+            if i.tool in params and set(i.required) - params[i.tool]
+        }
+        assert bad == {}

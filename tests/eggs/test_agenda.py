@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 from dataclasses import replace as dataclasses_replace
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
@@ -114,7 +113,7 @@ def test_suggested_actions_by_flag_kind(cfg, cal):
     )
     now = datetime(2026, 11, 9, 10, 0, tzinfo=ZoneInfo("Asia/Ho_Chi_Minh"))
 
-    # 1. APPROVAL_PENDING (esc level 1) -> eggs_decide_reschedule (missing ["approve", "note"])
+    # 1. APPROVAL_PENDING (esc level 1) -> eggs_decide_reschedule (missing ["approved", "reason"])
     iss_ap = _make_issue("RFID-1", summary="Approval pending", status="in_progress")
     snap_ap = Snapshot(
         issues={"RFID-1": iss_ap},
@@ -132,9 +131,9 @@ def test_suggested_actions_by_flag_kind(cfg, cal):
     assert len(agenda_ap[0].actions) == 1
     assert agenda_ap[0].actions[0].tool == "eggs_decide_reschedule"
     assert agenda_ap[0].actions[0].args == {"key": "RFID-1"}
-    assert agenda_ap[0].actions[0].missing == ["approve", "note"]
+    assert agenda_ap[0].actions[0].missing == ["approved", "reason"]
 
-    # 2. Story flags (AT_RISK, UNSCHEDULED on a story) -> eggs_flow_reschedule (missing ["proposed_due", "reason"])
+    # 2. Story flags (AT_RISK, UNSCHEDULED on a story) -> eggs_flow_reschedule (missing ["new_due", "reason"])
     iss_st_risk = _make_issue(
         "RFID-2", issue_type="story", summary="Story at risk", status="in_progress"
     )
@@ -152,8 +151,8 @@ def test_suggested_actions_by_flag_kind(cfg, cal):
     agenda_st = build_agenda(snap_st_risk, identity, cfg, now, cal)
     assert len(agenda_st) == 1
     assert agenda_st[0].actions[0].tool == "eggs_flow_reschedule"
-    assert agenda_st[0].actions[0].args == {"key": "RFID-2"}
-    assert agenda_st[0].actions[0].missing == ["proposed_due", "reason"]
+    assert agenda_st[0].actions[0].args == {"story_key": "RFID-2"}
+    assert agenda_st[0].actions[0].missing == ["new_due", "reason"]
 
     # 3. Work item OVERDUE (dev_task under story) -> eggs_submit_qc + eggs_finish + eggs_request_reschedule (missing ["proposed_end", "reason"])
     iss_wi_od = _make_issue(
@@ -418,11 +417,9 @@ def test_every_intent_tool_is_a_real_action():
             continue
         method_name = it.tool.removeprefix("eggs_")
         assert hasattr(Actions, method_name), f"Actions has no method {method_name}"
-        sig = inspect.signature(getattr(Actions, method_name))
-        for param in it.required:
-            assert param in sig.parameters, (
-                f"Parameter {param} not in Actions.{method_name} parameters: {list(sig.parameters.keys())}"
-            )
+        # Required arg names are checked against the registered tool schema in
+        # test_tools.TestIntentArgsMatchToolSchemas: agents call the tool, not
+        # Actions, and the two use different names for some params.
 
 
 def test_intents_for_dev_excludes_decide_reschedule():

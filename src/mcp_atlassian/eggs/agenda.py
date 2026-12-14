@@ -256,14 +256,14 @@ INTENTS: list[Intent] = [
             "decide reschedule",
         ],
         tool="eggs_decide_reschedule",
-        required=["key", "approve", "note"],
+        required=["key", "approved", "reason"],
     ),
     Intent(
         name="flow_reschedule",
         roles=frozenset({"lead_ba"}),
         examples=["dời hạn luồng RFID-45", "đổi due date story", "flow reschedule"],
         tool="eggs_flow_reschedule",
-        required=["key", "proposed_due", "reason"],
+        required=["story_key", "new_due", "reason"],
     ),
     Intent(
         name="story_step",
@@ -287,7 +287,7 @@ INTENTS: list[Intent] = [
             "UAT fail nhóm POS",
         ],
         tool="eggs_uat",
-        required=["epic_key", "actor", "action", "note"],
+        required=["epic", "actor", "action", "note"],
     ),
     Intent(
         name="cancel",
@@ -697,7 +697,7 @@ def build_agenda(
                     SuggestedAction(
                         tool="eggs_decide_reschedule",
                         args={"key": key},
-                        missing=["approve", "note"],
+                        missing=["approved", "reason"],
                     )
                 )
             elif issue.type == "story" and (
@@ -706,8 +706,8 @@ def build_agenda(
                 actions.append(
                     SuggestedAction(
                         tool="eggs_flow_reschedule",
-                        args={"key": key},
-                        missing=["proposed_due", "reason"],
+                        args={"story_key": key},
+                        missing=["new_due", "reason"],
                     )
                 )
             elif issue.is_work_item and (
@@ -890,7 +890,7 @@ def build_agenda(
                     SuggestedAction(
                         tool="eggs_decide_reschedule",
                         args={"key": key},
-                        missing=["approve", "note"],
+                        missing=["approved", "reason"],
                     )
                 ]
                 allowed = allowed_actions(issue, identity, cfg)
@@ -1061,7 +1061,7 @@ def build_agenda(
                         SuggestedAction(
                             tool="eggs_uat",
                             args={
-                                "epic_key": epic_key,
+                                "epic": epic_key,
                                 "actor": act.actor,
                                 "action": "start",
                             },
